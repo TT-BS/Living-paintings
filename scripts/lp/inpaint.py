@@ -51,15 +51,30 @@ def _dist(pad, cpad, half, ty, tx, sy, sx, offs):
     hole's edge is matched by the real context it touches, and good paint
     grows inward from the edge instead of an early guess reinforcing itself.
     """
-    d = np.zeros(len(ty), dtype=np.float32)
-    wsum = np.zeros(len(ty), dtype=np.float32)
+    # One flat index per patch centre, plus a constant per offset: a single
+    # 1-D gather (np.take) per offset instead of 2-D fancy indexing, which
+    # recomputed the row/column arithmetic for every pixel of every offset.
+    Wp = pad.shape[1]
+    P = pad.reshape(-1, pad.shape[2])
+    C = cpad.reshape(-1)
+    bt = (np.asarray(ty, dtype=np.intp) + half) * Wp + (np.asarray(tx, dtype=np.intp) + half)
+    bs = (np.asarray(sy, dtype=np.intp) + half) * Wp + (np.asarray(sx, dtype=np.intp) + half)
+    d = np.zeros(len(bt), dtype=np.float32)
+    wsum = np.zeros(len(bt), dtype=np.float32)
+    it = np.empty_like(bt)
+    i2 = np.empty_like(bs)
     for dy, dx in offs:
-        yy, xx = ty + half + dy, tx + half + dx
-        a = pad[yy, xx]
-        b = pad[sy + half + dy, sx + half + dx]
-        df = a - b
-        w = cpad[yy, xx]
-        d += (df * df).sum(-1) * w
+        o = dy * Wp + dx
+        np.add(bt, o, out=it)
+        np.add(bs, o, out=i2)
+        df = P.take(it, axis=0)
+        df -= P.take(i2, axis=0)
+        df *= df
+        e = df[:, 0] + df[:, 1]
+        e += df[:, 2]
+        w = C.take(it)
+        e *= w
+        d += e
         wsum += w
     return d / np.maximum(wsum, 1e-6)
 
@@ -103,6 +118,9 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
                 ax = nx[qy, qx] + dx * s
                 ok = (ay >= 0) & (ay < H) & (ax >= 0) & (ax < W)
                 ok[ok] = valid_src[ay[ok], ax[ok]]
+                # a candidate equal to the current match scores exactly d (same
+                # pad, same arithmetic), so it can never win: skip it
+                ok &= (ay != cy) | (ax != cx)
                 if not ok.any():
                     continue
                 dn = _dist(pad, cpad, half, ty[ok], tx[ok], ay[ok], ax[ok], offs)
@@ -118,6 +136,7 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
             ax = cx + rng.integers(-int(rad), int(rad) + 1, n)
             ok = (ay >= 0) & (ay < H) & (ax >= 0) & (ax < W)
             ok[ok] = valid_src[ay[ok], ax[ok]]
+            ok &= (ay != cy) | (ax != cx)
             if ok.any():
                 dn = _dist(pad, cpad, half, ty[ok], tx[ok], ay[ok], ax[ok], offs)
                 better = dn < d[ok]
@@ -136,18 +155,23 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
         hy, hx = np.nonzero(hole & io.dilate(target, half))
         acc = np.zeros((len(hy), 3), dtype=np.float32)
         wsum = np.zeros(len(hy), dtype=np.float32)
+        # Flat gathers; a proposal from outside the image or from a non-target
+        # pixel carries weight 0, and adding 0 leaves acc and wsum bit-for-bit
+        # unchanged, so no per-offset boolean subsetting is needed.
+        wflat, nyf, nxf = wmap.reshape(-1), ny.reshape(-1), nx.reshape(-1)
+        imf = img.reshape(-1, 3)
         for dy, dx in full:
             qy, qx = hy - dy, hx - dx
-            ok = (qy >= 0) & (qy < H) & (qx >= 0) & (qx < W)
-            w = np.zeros(len(hy), dtype=np.float32)
-            w[ok] = wmap[qy[ok], qx[ok]]
-            ok &= w > 0
-            if not ok.any():
+            inside = (qy >= 0) & (qy < H) & (qx >= 0) & (qx < W)
+            q = np.clip(qy, 0, H - 1) * W + np.clip(qx, 0, W - 1)
+            w = wflat.take(q)
+            w[~inside] = 0
+            if not w.any():
                 continue
-            sy = np.clip(ny[qy[ok], qx[ok]] + dy, 0, H - 1)
-            sx = np.clip(nx[qy[ok], qx[ok]] + dx, 0, W - 1)
-            acc[ok] += img[sy, sx] * w[ok, None]
-            wsum[ok] += w[ok]
+            sy = np.clip(nyf.take(q) + dy, 0, H - 1)
+            sx = np.clip(nxf.take(q) + dx, 0, W - 1)
+            acc += imf.take(sy * W + sx, axis=0) * w[:, None]
+            wsum += w
         got = wsum > 0
         img = img.copy()
         img[hy[got], hx[got]] = acc[got] / wsum[got, None]
