@@ -435,7 +435,8 @@ LP.mount = function (target, scene, opts) {
   inst.snapshot = function (type, q) {
     if (inst.disposed) throw new Error('living-picture: instance destroyed');
     if (inst.error || inst.reduced || inst.resting || userPaused && !inst.scripted || !G || lost) {
-      var original = document.createElement('canvas'); original.width = fallback.naturalWidth || W; original.height = fallback.naturalHeight || H;
+      var original = document.createElement('canvas'), fs0 = inst.fixedSize;   // capture: every frame the same size
+      original.width = fs0 ? fs0[0] : fallback.naturalWidth || W; original.height = fs0 ? fs0[1] : fallback.naturalHeight || H;
       original.getContext('2d').drawImage(fallback, 0, 0, original.width, original.height);
       return original.toDataURL(type || 'image/png', q);
     }

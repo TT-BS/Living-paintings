@@ -172,7 +172,7 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
                 continue
             sy = np.clip(nyf.take(q) + dy, 0, H - 1)
             sx = np.clip(nxf.take(q) + dx, 0, W - 1)
-            acc += imf.take(sy * W + sx, axis=0) * w[:, None]
+            acc += imf.take(sy.astype(np.intp) * W + sx, axis=0) * w[:, None]
             wsum += w
         got = wsum > 0
         img = img.copy()

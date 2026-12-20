@@ -122,7 +122,10 @@ const ext = A.png ? 'png' : 'jpg';
 
 let times = null, video = A.video ? parseFloat(A.video) : 0;
 if (A.times) times = A.times.split(',').map(Number);
-else if (A.every) { const e = parseFloat(A.every), d = parseFloat(A.duration || '8'); times = []; for (let t = 0; t <= d + 1e-6; t += e) times.push(+t.toFixed(3)); }
+if (times && !times.every((t) => Number.isFinite(t) && t >= 0)) { console.error('capture: --times must be finite and nonnegative'); process.exit(2); }
+// one run forward in time: peaks, tracks and the event list then describe a single continuous playback
+if (times) times = [...new Set(times)].sort((a, b) => a - b);
+else if (A.every) { const e = parseFloat(A.every), d = parseFloat(A.duration || '8'); times = []; for (let i = 0; i * e <= d + 1e-6; i++) times.push(i * e); }     // full precision: the tick is taken from it
 else if (!video) times = [0, 1, 2, 3, 4, 6, 8, 10];
 
 const tmpBase = path.resolve(A.tmp || os.tmpdir());
@@ -242,7 +245,7 @@ try {
     var kind = ${JSON.stringify(ptr[0])}, a = ${span[0]}, b = ${span[1]}, gusts = ${JSON.stringify(gusts)}, fired = {}, lastT = 0;
     if (gusts) { lp.world.scene.wind = lp.world.scene.wind || {}; lp.world.scene.wind.gust = false; lp.world.scene.wind.opening = null; lp.world.scene.wind.__forced = true; }
     lp.seek(0, function (world, t) {
-      if (t < lastT) fired = {};
+      if (t < lastT || t === 0) fired = {};          // a rewind starts again at 0: events fire again
       lastT = t;
       var sv = ${scrollV === null ? 'null' : scrollV}; if (sv !== null) world.scroll = sv;
       if (kind !== 'none' && t >= a && t <= b) {
@@ -264,6 +267,9 @@ try {
   // The player steps in whole 1/60 s ticks. Frames are placed on absolute ticks (round(t * 60)), so every frame rate and
   // sampling interval lands on the same simulation; stepping by rounded deltas drifted (24 fps ran 72 ticks a second).
   let tick = 0;
+  // a hair above the float value, so a time that is an exact half tick in decimal (5/24 s = 12.5 ticks) rounds the
+  // same way here as in the video loop's exact i * 60 / fps
+  const tickOf = (t) => Math.round(t * 60 + 1e-7);
   async function grab(file, target) {
     // step, render and read back in one task (advance skips its own draw: the snapshot draws once), then fetch the
     // image in pieces: one very large message can stall the socket
@@ -283,8 +289,11 @@ try {
   const tracks = A.track ? String(A.track).split(';').map((s) => { const [id, xy] = s.split(':'); const [x, y] = xy.split(',').map(Number); return [id.trim(), x, y]; }) : [];
   if (times) {
     for (const t of times) {
-      if (!Number.isFinite(t) || t < 0) throw new Error('capture: times must be finite and nonnegative, got ' + t);
-      await grab(path.join(out, `${prefix}_t${t.toFixed(2).padStart(5, '0')}.${ext}`), Math.round(t * 60));
+      const k = tickOf(t);
+      // two ticks that share a two-decimal name get the tick appended rather than overwrite each other
+      let name = `${prefix}_t${t.toFixed(2).padStart(5, '0')}`;
+      if (written.some((f) => path.basename(f).startsWith(name + '.'))) name += `_k${k}`;
+      await grab(path.join(out, `${name}.${ext}`), k);
       if (A.eval) (result.evals = result.evals || []).push({ t, value: await evaluate(`(function(lp, world){ return (${A.eval}); })(window.__lp, window.__lp.world)`) });
       if (A.channels || A.track) samples.push({ t, v: await evaluate(`(function(lp, world){ return {
         ch: ${JSON.stringify(chNames)}.map(function (n) { return world.ch.v[n] == null ? null : world.ch.v[n]; }),
@@ -321,7 +330,7 @@ try {
     for (const f of fs.readdirSync(dir)) if (/^v_\d{5}\.(jpg|png)$/.test(f)) fs.rmSync(path.join(dir, f));
     await evaluate('window.__lp.seek(0, window.__lp.script)'); tick = 0;
     const n = Math.round(video * fps);
-    for (let i = 0; i < n; i++) await grab(path.join(dir, `v_${String(i).padStart(5, '0')}.${ext}`), Math.round(i * 60 / fps));
+    for (let i = 0; i < n; i++) await grab(path.join(dir, `v_${String(i).padStart(5, '0')}.${ext}`), tickOf(i / fps));
     const mp4 = path.join(out, prefix + '.mp4');
     const mac = process.platform === 'darwin';
     const why = (r) => (r.error ? r.error.code === 'ENOENT' ? 'not found' : r.error.message : r.signal ? 'was killed by ' + r.signal : 'exited with ' + r.status)
