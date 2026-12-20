@@ -227,7 +227,10 @@ LP.Layer = function (def, world, img) {
 LP.Layer.prototype.build = function () {
   var def = this.def, world = this.world, r = this.rect, G = world.G, gl = G.gl;
   // building again (a rewind, a restored graphics context) must start clean: no doubled deformers, no stale state
-  if (this.tex) gl.deleteTexture(this.tex);
+  // the decoded source image does not change during a mount, so a rewind keeps its texture instead of uploading it again
+  var keepTex = this.tex && this.texG === G && this.texImg === this.img && this.img.tagName === 'IMG';
+  if (this.tex && !keepTex) gl.deleteTexture(this.tex);
+  this.opacity = def.opacity == null ? 1 : def.opacity;
   if (this.blinkTex) gl.deleteTexture(this.blinkTex);
   if (this.blinkMask) gl.deleteTexture(this.blinkMask);
   if (this.blinkPaint) gl.deleteTexture(this.blinkPaint);
@@ -241,7 +244,7 @@ LP.Layer.prototype.build = function () {
   this.xf = [1, 0, 0, 0, 1, 0, 0, 0, 1]; this.fullXf = null; this.bFade = null;
   if (def.fixed && ((this.img.naturalWidth || this.img.width) !== r[2] || (this.img.naturalHeight || this.img.height) !== r[3] || Math.max(r[2], r[3]) > G.maxTex))
     throw new Error('living-picture: fixed source must retain its verified native size within GPU texture capacity');
-  this.tex = LP.texture(G, this.img);
+  if (!keepTex) { this.tex = LP.texture(G, this.img); this.texG = G; this.texImg = this.img; }
   if (this.warps.some(function(w){return w.type==='blink';})) {
     if (!G.derivatives) throw new Error('living-picture: source-paint blink requires OES_standard_derivatives for pose-aware filtering');
     if (def.flow || def.ripples || def.sprites) throw new Error('living-picture: blink paint must share a normal mesh, without flow, ripples or sprites');
@@ -397,8 +400,9 @@ LP.Layer.prototype.rootField = function (roots, mode, reachOverride) {
 LP.Sway = function (layer, def) {
   var P = LP.PRESETS[def.preset || 'plant'] || LP.PRESETS.plant, world = layer.world, rng = world.rng;
   var o = {}; for (var kk in P) o[kk] = P[kk]; for (kk in def) o[kk] = def[kk];
-  this.o = o; this.layer = layer;
-  var roots = (o.roots || (o.root ? [o.root] : [])).map(function (r) { return Array.isArray(r) ? { at: r } : r; });
+  this.o = o; this.layer = layer; this.windAt = [0, 0];
+  // copies: the spring, history and seed written onto each root below belong to this player, not to the shared scene
+  var roots = (o.roots || (o.root ? [o.root] : [])).map(function (r) { return Array.isArray(r) ? { at: r } : Object.assign({}, r); });
   if (o.tip && roots.length === 1 && !roots[0].tip) roots[0].tip = o.tip;
   if (!roots[0]) roots = [{ at: [layer.rect[0] + layer.rect[2] / 2, layer.rect[1] + layer.rect[3] / 2] }];
   var mode = o.weight || ((roots.length === 1 && roots[0].tip) ? 'axis' : 'geo');
@@ -490,7 +494,7 @@ LP.Sway.prototype.apply = function (pos, t) {
     if (local) {
       // held all along (a field, a hedge, ivy): every bit answers the wind where it stands,
       // so a gust is seen crossing it as a moving band
-      var wv = wind.at(rest[i * 2], rest[i * 2 + 1]); gustHere = Math.hypot(wv[0], wv[1]);
+      var wv = wind.at(rest[i * 2], rest[i * 2 + 1], this.windAt); gustHere = Math.hypot(wv[0], wv[1]);
       if (lean) {
         var yn = LP.clamp((rest[i * 2 + 1] - top) / height, 0, 1), lk = lean[1] + (lean[0] - lean[1]) * yn;
         var pd = o.painted || 0;

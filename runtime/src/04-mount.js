@@ -39,9 +39,9 @@ LP.mount = function (target, scene, opts) {
   var W = scene.size[0], H = scene.size[1];
   var canvas = el.tagName === 'CANVAS' ? el : document.createElement('canvas');
   var box = canvas === el ? el.parentNode : el;
-  var fallback = box && box.querySelector ? box.querySelector('img') : null;
+  var fallback = box && box.querySelector ? box.querySelector('img') : null, ownsFallback = false;
   if (!fallback && (opts.original || scene.original)) {
-    fallback = document.createElement('img');
+    fallback = document.createElement('img'); ownsFallback = true;
     var originalSrc = opts.original || scene.original;
     fallback.src = opts.assets && opts.assets[originalSrc] || (opts.original ? opts.original : (opts.base || '') + scene.original);
     fallback.alt = opts.alt || ''; fallback.style.cssText = 'display:block;width:100%;height:auto';
@@ -195,11 +195,14 @@ LP.mount = function (target, scene, opts) {
   function render() {
     if (inst.disposed || !G || inst.reduced || lost) return false;
     var gl = G.gl, U = G.U, t = world.time, cam = world.camera, ch = world.ch, i, k;
-    var dpr = Math.min(opts.maxDpr || 2, window.devicePixelRatio || 1);
-    var cw = Math.max(2, Math.round((canvas.clientWidth || W) * dpr)), chh = Math.max(2, Math.round((canvas.clientHeight || H) * dpr));
-    var cap = opts.maxPixels || 3.2e6;
-    if (cw * chh > cap) { var sc = Math.sqrt(cap / (cw * chh)); cw = Math.round(cw * sc); chh = Math.round(chh * sc); }
-    if (inst.fixedSize) { cw = inst.fixedSize[0]; chh = inst.fixedSize[1]; }
+    var cw, chh;
+    if (inst.fixedSize) { cw = inst.fixedSize[0]; chh = inst.fixedSize[1]; }      // capture: no layout read needed
+    else {
+      var dpr = Math.min(opts.maxDpr || 2, window.devicePixelRatio || 1);
+      cw = Math.max(2, Math.round((canvas.clientWidth || W) * dpr)); chh = Math.max(2, Math.round((canvas.clientHeight || H) * dpr));
+      var cap = opts.maxPixels || 3.2e6;
+      if (cw * chh > cap) { var sc = Math.sqrt(cap / (cw * chh)); cw = Math.round(cw * sc); chh = Math.round(chh * sc); }
+    }
     if (canvas.width !== cw || canvas.height !== chh) { canvas.width = cw; canvas.height = chh; }
     gl.viewport(0, 0, cw, chh);
     gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -406,7 +409,7 @@ LP.mount = function (target, scene, opts) {
     clearRest(); inst.scripted = true; wake(); rewind(); inst.script = script || null;
     return inst.advance(t);
   };
-  inst.advance = function (dt) {
+  inst.advance = function (dt, deferRender) {
     if (inst.disposed || !G || inst.reduced || lost) { still(); return world.time; }
     if (!Number.isFinite(dt) || dt < 0) throw new Error('living-picture: advance must be finite and nonnegative');
     clearRest(); inst.scripted = true; stop();
@@ -419,6 +422,7 @@ LP.mount = function (target, scene, opts) {
       }
       w = eligibleRest();
       if (w) { still(); inst.resting = true; inst.restUntil = w.end; }
+      else if (deferRender) showMotion();          // the caller renders next (a snapshot), so do not draw twice
       else if (render()) showMotion();
     } catch (error) { fail(error); throw error; }
     return world.time;
@@ -447,6 +451,8 @@ LP.mount = function (target, scene, opts) {
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
+    // an original this mount added itself goes too, so the next mount here does not show it as its own fallback
+    if (ownsFallback && fallback.parentNode) fallback.parentNode.removeChild(fallback);
   };
 
   var lastPuff = 0, lastMoveT = 0, lastX = 0, lastY = 0;
@@ -508,11 +514,14 @@ LP.mount = function (target, scene, opts) {
     controller = typeof AbortController === 'function' ? new AbortController() : null;
     var signal = controller && controller.signal;
     var srcs = scene.layers.map(function (l) { return (opts.assets && opts.assets[l.src]) || ((opts.base || '') + l.src); });
-    var loads = inst.images ? Promise.resolve(inst.images) : Promise.all(srcs.map(function (src) { return LP.loadImage(src, signal); })).then(function (images) {
-      if (scene.flowMap) return LP.loadImage((opts.assets && opts.assets[scene.flowMap]) || ((opts.base || '') + scene.flowMap), signal).then(function (f) { images.flow = f; return images; });
-      return images;
-    }).then(function (images) {
-      if (scene.lightMap && !images.light) return LP.loadImage((opts.assets && opts.assets[scene.lightMap]) || ((opts.base || '') + scene.lightMap), signal).then(function (l) { images.light = l; return images; });
+    // the flow and light maps do not depend on the layers, so all images are requested at once
+    var map = function (key) { return key ? LP.loadImage((opts.assets && opts.assets[key]) || ((opts.base || '') + key), signal) : null; };
+    var loads = inst.images ? Promise.resolve(inst.images) : Promise.all([
+      Promise.all(srcs.map(function (src) { return LP.loadImage(src, signal); })), map(scene.flowMap), map(scene.lightMap)
+    ]).then(function (parts) {
+      var images = parts[0];
+      if (parts[1]) images.flow = parts[1];
+      if (parts[2]) images.light = parts[2];
       return images;
     });
     pending = loads.then(function (images) {
@@ -528,7 +537,7 @@ LP.mount = function (target, scene, opts) {
   function onRestored() { if (inst.disposed) return; lost = false; inst.ready = initialize(); inst.ready.catch(function () {}); }
   listen(canvas, 'webglcontextlost', onLost); listen(canvas, 'webglcontextrestored', onRestored);
   listen(window, 'pointermove', onMove, { passive: true }); listen(canvas, 'pointerdown', onDown, { passive: true });
-  listen(window, 'scroll', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
+  listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
   if (typeof IntersectionObserver === 'function') { io = new IntersectionObserver(function (en) { if (inst.disposed) return; onscreen = !!(en[0] && en[0].isIntersecting); wake(); }, { rootMargin: '80px' }); io.observe(canvas); }
   if (mq) {
     var onMq = function () {

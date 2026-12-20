@@ -261,9 +261,16 @@ try {
 
   const mime = A.png ? 'image/png' : 'image/jpeg';
   const written = [];
-  async function grab(file) {
-    // render and read back in one task, then fetch the image in pieces: one very large message can stall the socket
-    const len = await evaluate(`(window.__capbuf = window.__lp.snapshot('${mime}', 0.92)).length`);
+  // The player steps in whole 1/60 s ticks. Frames are placed on absolute ticks (round(t * 60)), so every frame rate and
+  // sampling interval lands on the same simulation; stepping by rounded deltas drifted (24 fps ran 72 ticks a second).
+  let tick = 0;
+  async function grab(file, target) {
+    // step, render and read back in one task (advance skips its own draw: the snapshot draws once), then fetch the
+    // image in pieces: one very large message can stall the socket
+    if (target < tick) { await evaluate(`window.__lp.seek(0, window.__lp.script)`); tick = 0; }
+    const ticks = target - tick; tick = target;
+    const len = await evaluate(`(function (lp) { lp.advance(${ticks} / 60, true);
+      return (window.__capbuf = lp.snapshot('${mime}', 0.92)).length; })(window.__lp)`);
     let url = '';
     for (let a = 0; a < len; a += 400000) url += await evaluate(`window.__capbuf.slice(${a}, ${a + 400000})`);
     await evaluate('window.__capbuf = null');
@@ -275,10 +282,9 @@ try {
   const chNames = A.channels ? String(A.channels).split(',').map((s) => s.trim()).filter(Boolean) : [];
   const tracks = A.track ? String(A.track).split(';').map((s) => { const [id, xy] = s.split(':'); const [x, y] = xy.split(',').map(Number); return [id.trim(), x, y]; }) : [];
   if (times) {
-    let now = 0;
     for (const t of times) {
-      if (t > now) { await evaluate(`window.__lp.advance(${(t - now).toFixed(4)})`); now = t; } else await evaluate('window.__lp.advance(0)');
-      await grab(path.join(out, `${prefix}_t${t.toFixed(2).padStart(5, '0')}.${ext}`));
+      if (!Number.isFinite(t) || t < 0) throw new Error('capture: times must be finite and nonnegative, got ' + t);
+      await grab(path.join(out, `${prefix}_t${t.toFixed(2).padStart(5, '0')}.${ext}`), Math.round(t * 60));
       if (A.eval) (result.evals = result.evals || []).push({ t, value: await evaluate(`(function(lp, world){ return (${A.eval}); })(window.__lp, window.__lp.world)`) });
       if (A.channels || A.track) samples.push({ t, v: await evaluate(`(function(lp, world){ return {
         ch: ${JSON.stringify(chNames)}.map(function (n) { return world.ch.v[n] == null ? null : world.ch.v[n]; }),
@@ -313,12 +319,9 @@ try {
     const dir = path.join(out, prefix + '_frames'); fs.mkdirSync(dir, { recursive: true });
     // frames left by an earlier, longer run would be encoded after this run's own
     for (const f of fs.readdirSync(dir)) if (/^v_\d{5}\.(jpg|png)$/.test(f)) fs.rmSync(path.join(dir, f));
-    await evaluate('window.__lp.seek(0, window.__lp.script)');
+    await evaluate('window.__lp.seek(0, window.__lp.script)'); tick = 0;
     const n = Math.round(video * fps);
-    for (let i = 0; i < n; i++) {
-      if (i) await evaluate(`window.__lp.advance(${(1 / fps).toFixed(5)})`);
-      await grab(path.join(dir, `v_${String(i).padStart(5, '0')}.${ext}`));
-    }
+    for (let i = 0; i < n; i++) await grab(path.join(dir, `v_${String(i).padStart(5, '0')}.${ext}`), Math.round(i * 60 / fps));
     const mp4 = path.join(out, prefix + '.mp4');
     const mac = process.platform === 'darwin';
     const why = (r) => (r.error ? r.error.code === 'ENOENT' ? 'not found' : r.error.message : r.signal ? 'was killed by ' + r.signal : 'exited with ' + r.status)

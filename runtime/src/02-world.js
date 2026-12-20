@@ -49,8 +49,8 @@ LP.Wind.prototype.step = function (t) {
   this.gusts = this.gusts.filter(function (g) { return t - g.t0 < g.length + 4 + 2.2 * W / g.speed; });
   this.puffs = this.puffs.filter(function (p) { return t - p.t0 < 3; });
 };
-/* wind vector at a point: [x, y], length is strength (about 0..1.3) */
-LP.Wind.prototype.at = function (x, y) {
+/* wind vector at a point: [x, y], length is strength (about 0..1.3); `out`, if given, is filled and returned */
+LP.Wind.prototype.at = function (x, y, out) {
   var t = this.t, W = this.size[0];
   var b = this.breeze * (0.55 + 0.9 * LP.noise2(t * 0.23 + x / W * 0.8, y / W * 0.8 + 3.1));
   var wx = this.dir[0] * b, wy = this.dir[1] * b;
@@ -76,7 +76,8 @@ LP.Wind.prototype.at = function (x, y) {
     var k = Math.exp(-(dx * dx + dy * dy) / (2 * p.r * p.r)) * LP.smooth(0, 0.15, age) * (1 - LP.smooth(0.5, 2.6, age)) * p.strength;
     wx += p.dir[0] * k; wy += p.dir[1] * k;
   }
-  return [wx, wy];
+  if (!out) return [wx, wy];
+  out[0] = wx; out[1] = wy; return out;
 };
 
 /* ---------- channels: named values that describe what something is doing ---------- */
