@@ -488,16 +488,41 @@ def stroke_mask(shape, pts, width):
     return np.asarray(im) > 127
 
 
+def _crop(mask, pad):
+    """The mask's bounding box grown by `pad` px (clamped), or None if empty."""
+    rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+    if len(rows) == 0:
+        return None
+    H, W = mask.shape
+    return (slice(max(0, rows[0] - pad), min(H, rows[-1] + 1 + pad)),
+            slice(max(0, cols[0] - pad), min(W, cols[-1] + 1 + pad)))
+
+
 def dilate(mask, r):
     if r <= 0:
         return mask.copy()
-    return ndi.distance_transform_edt(~mask) <= r
+    # The distance transform only needs the set pixels plus r around them;
+    # nothing further out can be within r. Same result, far less work on
+    # small masks in big pictures.
+    box = _crop(mask, int(np.ceil(r)) + 1)
+    if box is None:
+        return ndi.distance_transform_edt(~mask) <= r
+    out = np.zeros(mask.shape, dtype=bool)
+    out[box] = ndi.distance_transform_edt(~mask[box]) <= r
+    return out
 
 
 def erode(mask, r):
     if r <= 0:
         return mask.copy()
-    return ndi.distance_transform_edt(mask) > r
+    # Every pixel outside the bounding box is unset, so a one-pixel unset ring
+    # around it is always at least as near as anything beyond: exact.
+    box = _crop(mask, 1)
+    if box is None:
+        return ndi.distance_transform_edt(mask) > r
+    out = np.zeros(mask.shape, dtype=bool)
+    out[box] = ndi.distance_transform_edt(mask[box]) > r
+    return out
 
 
 def bbox(mask, pad=0, shape=None):

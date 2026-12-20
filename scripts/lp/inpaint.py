@@ -52,19 +52,21 @@ def _dist(pad, cpad, half, ty, tx, sy, sx, offs):
     grows inward from the edge instead of an early guess reinforcing itself.
     """
     # One flat index per patch centre, plus a constant per offset: a single
-    # 1-D gather (np.take) per offset instead of 2-D fancy indexing, which
-    # recomputed the row/column arithmetic for every pixel of every offset.
+    # 1-D gather (np.take) per offset instead of 2-D fancy indexing.
     Wp = pad.shape[1]
     P = pad.reshape(-1, pad.shape[2])
     C = cpad.reshape(-1)
     bt = (np.asarray(ty, dtype=np.intp) + half) * Wp + (np.asarray(tx, dtype=np.intp) + half)
     bs = (np.asarray(sy, dtype=np.intp) + half) * Wp + (np.asarray(sx, dtype=np.intp) + half)
+    return _dist_flat(P, C, bt, bs, [dy * Wp + dx for dy, dx in offs])
+
+
+def _dist_flat(P, C, bt, bs, offs):
     d = np.zeros(len(bt), dtype=np.float32)
     wsum = np.zeros(len(bt), dtype=np.float32)
     it = np.empty_like(bt)
     i2 = np.empty_like(bs)
-    for dy, dx in offs:
-        o = dy * Wp + dx
+    for o in offs:
         np.add(bt, o, out=it)
         np.add(bs, o, out=i2)
         df = P.take(it, axis=0)
