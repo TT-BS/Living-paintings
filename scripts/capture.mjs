@@ -140,6 +140,8 @@ const child = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', '--u
   '--use-mock-keychain', '--password-store=basic', '--disable-features=MacAppCodeSignClone',
   '--no-default-browser-check', '--disable-extensions', '--hide-scrollbars', '--mute-audio', '--disable-background-networking',
   '--disk-cache-size=1', '--ignore-gpu-blocklist', '--enable-webgl', '--allow-file-access-from-files',
+  // with no usable GPU (CI runners, VMs), current Chrome only offers WebGL in software when allowed to
+  '--enable-unsafe-swiftshader',
   '--window-size=' + (width + 40) + ',' + (width * 2 + 40), 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
 
 let cleaned = false;
