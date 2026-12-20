@@ -117,6 +117,7 @@ const out = path.resolve(A.out);
 if (!(A.probe || A.bench)) fs.mkdirSync(out, { recursive: true });
 const width = parseInt(A.width || '720', 10);
 const fps = parseInt(A.fps || '30', 10);
+if (A.video && !(fps > 0 && fps <= 240)) { console.error('capture: --fps must be a whole number from 1 to 240'); process.exit(2); }
 const prefix = A.name || 'f';
 const ext = A.png ? 'png' : 'jpg';
 
@@ -125,7 +126,8 @@ if (A.times) times = A.times.split(',').map(Number);
 if (times && !times.every((t) => Number.isFinite(t) && t >= 0)) { console.error('capture: --times must be finite and nonnegative'); process.exit(2); }
 // one run forward in time: peaks, tracks and the event list then describe a single continuous playback
 if (times) times = [...new Set(times)].sort((a, b) => a - b);
-else if (A.every) { const e = parseFloat(A.every), d = parseFloat(A.duration || '8'); times = []; for (let i = 0; i * e <= d + 1e-6; i++) times.push(i * e); }     // full precision: the tick is taken from it
+else if (A.every) { const e = parseFloat(A.every), d = parseFloat(A.duration || '8');
+  if (!(e > 0) || !(d >= 0)) { console.error('capture: --every must be a positive number of seconds and --duration nonnegative'); process.exit(2); } times = []; for (let i = 0; i * e <= d + 1e-6; i++) times.push(i * e); }     // full precision: the tick is taken from it
 else if (!video) times = [0, 1, 2, 3, 4, 6, 8, 10];
 
 const tmpBase = path.resolve(A.tmp || os.tmpdir());

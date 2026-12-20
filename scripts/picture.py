@@ -120,12 +120,20 @@ def cmd_look(a):
 
 def cmd_cut(a):
     from lp import layers
-    with open(a.plan) as f:
-        plan = json.load(f)
+    try:
+        with open(a.plan) as f:
+            plan = json.load(f)
+    except OSError as e:
+        print(_j({"error": "cannot read the plan: %s" % e}))
+        sys.exit(2)
+    except ValueError as e:               # a typo in hand-written JSON: say where, not a traceback
+        print(_j({"error": "%s is not valid JSON: %s" % (a.plan, e)}))
+        sys.exit(2)
     if a.out:
         plan["out"] = a.out
     man = layers.build(plan, os.path.dirname(os.path.abspath(a.plan)), log=lambda m: sys.stderr.write(m + "\n"))
-    print(_j({"layers": [l["id"] for l in man["layers"]], "rest_error": man["rest_error"]}))
+    print(_j({"layers": [l["id"] for l in man["layers"]], "rest_error": man["rest_error"],
+              "encoded_rest_error": man.get("encoded_rest_error"), "rest_clusters": (man.get("rest_clusters") or [])[:5]}))
 
 
 def cmd_bundle(a):
@@ -245,7 +253,6 @@ def cmd_rectify(a):
 
 
 def main():
-    _need()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
 
@@ -384,10 +391,11 @@ def main():
                    help="cap for the output's longer side (px; 0 = none); never enlarged beyond the work's own detail")
     p.set_defaults(fn=cmd_rectify)
 
-    a = ap.parse_args()
+    a = ap.parse_args()                # --help works even before the numeric dependencies are installed
     if not getattr(a, "fn", None):
         ap.print_help()
         sys.exit(1)
+    _need()
     a.fn(a)
 
 

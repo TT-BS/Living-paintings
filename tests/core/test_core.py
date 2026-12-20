@@ -1,0 +1,81 @@
+"""Fast checks for the core picture tools. Run: python3 -m unittest discover -s tests/core
+
+They pin the promises the speed work relies on: the cropped morphology equals the full-frame
+transform, and the patch fill is deterministic and matches a plain reference of its distance.
+"""
+import os
+import sys
+import unittest
+
+import numpy as np
+from scipy import ndimage as ndi
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
+from lp import imgops as io  # noqa: E402
+from lp import inpaint  # noqa: E402
+
+
+def _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs):
+    """The original 2-D indexed patch distance, kept as the reference."""
+    d = np.zeros(len(ty), dtype=np.float32)
+    wsum = np.zeros(len(ty), dtype=np.float32)
+    for dy, dx in offs:
+        yy, xx = ty + half + dy, tx + half + dx
+        df = pad[yy, xx] - pad[sy + half + dy, sx + half + dx]
+        w = cpad[yy, xx]
+        d += (df * df).sum(-1) * w
+        wsum += w
+    return d / np.maximum(wsum, 1e-6)
+
+
+class Morphology(unittest.TestCase):
+    def test_cropped_equals_full_frame(self):
+        rng = np.random.default_rng(1)
+        for _ in range(300):
+            H, W = rng.integers(3, 60, 2)
+            m = np.zeros((H, W), bool)
+            for _ in range(rng.integers(0, 4)):
+                y, x = rng.integers(0, H), rng.integers(0, W)
+                m[y:y + rng.integers(1, 15), x:x + rng.integers(1, 15)] = True
+            if rng.random() < 0.3:
+                m |= rng.random((H, W)) < 0.03
+            r = float(rng.choice([0.5, 1, 1.5, 2, 3.7, 7, 12]))
+            np.testing.assert_array_equal(io.dilate(m, r), ndi.distance_transform_edt(~m) <= r)
+            np.testing.assert_array_equal(io.erode(m, r), ndi.distance_transform_edt(m) > r)
+
+
+class PatchFill(unittest.TestCase):
+    def _picture(self):
+        rng = np.random.default_rng(7)
+        y, x = np.mgrid[0:96, 0:128].astype(np.float32)
+        img = np.stack([np.sin(x / 9) * 0.3 + 0.5, np.cos(y / 7) * 0.3 + 0.5, (x + y) / 224], -1).astype(np.float32)
+        img += rng.random(img.shape).astype(np.float32) * 0.05
+        hole = np.zeros((96, 128), bool)
+        hole[30:60, 40:80] = True
+        return img, hole
+
+    def test_distance_matches_reference(self):
+        img, hole = self._picture()
+        half = 3
+        pad = np.pad(img, ((half, half), (half, half), (0, 0)), mode="edge")
+        cpad = np.pad(np.where(hole, 0.3, 1.0).astype(np.float32), ((half, half), (half, half)), mode="edge")
+        rng = np.random.default_rng(3)
+        n = 500
+        ty, tx = rng.integers(0, 96, n), rng.integers(0, 128, n)
+        sy, sx = rng.integers(0, 96, n).astype(np.int32), rng.integers(0, 128, n).astype(np.int32)
+        for step in (1, 2):
+            offs = inpaint._offsets(half, step)
+            np.testing.assert_array_equal(inpaint._dist(pad, cpad, half, ty, tx, sy, sx, offs),
+                                          _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs))
+
+    def test_fill_is_deterministic_and_keeps_known_paint(self):
+        img, hole = self._picture()
+        a = inpaint.fill(img, hole, seed=0)
+        b = inpaint.fill(img, hole, seed=0)
+        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(a[~hole], img[~hole])
+        self.assertTrue(np.isfinite(a).all())
+
+
+if __name__ == "__main__":
+    unittest.main()
