@@ -307,7 +307,13 @@ def soften(rgb, mask, feather=1.0, radius=None):
     if feather <= 0:
         return m
     r = int(radius or max(2, round(feather * 2.0)))
-    a = io.guided_filter_color(rgb, m, r, 2e-3)
+    # The result is only kept within r + 1 of the mask, and the filter looks 2r further:
+    # a small object in a large picture need not filter the whole picture.
+    at = io.support(mask, 3 * r + 2)
+    if at is None:
+        return m
+    a = np.zeros_like(m)
+    a[at] = io.guided_filter_color(rgb[at], m[at], r, 2e-3)
     a = np.clip((a - 0.08) / 0.84, 0, 1)
     # never grow far beyond the hard mask, never eat far into it
     grow = io.dilate(mask, r + 1)

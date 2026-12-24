@@ -5,6 +5,7 @@ transform, and the patch fill is deterministic and matches a plain reference of 
 """
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -12,7 +13,7 @@ from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
 from lp import imgops as io  # noqa: E402
-from lp import inpaint  # noqa: E402
+from lp import inpaint, layers  # noqa: E402
 
 
 def _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs):
@@ -54,19 +55,33 @@ class PatchFill(unittest.TestCase):
         hole[30:60, 40:80] = True
         return img, hole
 
-    def test_distance_matches_reference(self):
+    def _patches(self, dtype):
         img, hole = self._picture()
         half = 3
-        pad = np.pad(img, ((half, half), (half, half), (0, 0)), mode="edge")
+        pad = np.pad(img, ((half, half), (half, half), (0, 0)), mode="edge").astype(dtype)
         cpad = np.pad(np.where(hole, 0.3, 1.0).astype(np.float32), ((half, half), (half, half)), mode="edge")
+        P = np.zeros((pad.shape[0] * pad.shape[1], 4), dtype)
+        P[:, :3] = pad.reshape(-1, 3)
         rng = np.random.default_rng(3)
-        n = 500
-        ty, tx = rng.integers(0, 96, n), rng.integers(0, 128, n)
-        sy, sx = rng.integers(0, 96, n).astype(np.int32), rng.integers(0, 128, n).astype(np.int32)
-        for step in (1, 2):
-            offs = inpaint._offsets(half, step)
-            np.testing.assert_array_equal(inpaint._dist(pad, cpad, half, ty, tx, sy, sx, offs),
-                                          _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs))
+        n = 2 * inpaint._BLOCK + 500             # more than one block, the last one short
+        at = [rng.integers(0, m, n) for m in (96, 128, 96, 128, 96, 128)]
+        flat = [(y + half) * pad.shape[1] + x + half for y, x in zip(at[::2], at[1::2])]
+        return half, pad, cpad, P, cpad.reshape(-1), at, flat
+
+    def test_distance_matches_reference(self):
+        for dtype in (np.float32, np.float64):
+            half, pad, cpad, P, C, at, (t, now, cand) = self._patches(dtype)
+            for step in (1, 2):
+                offs = inpaint._offsets(half, step)
+                flat = [dy * pad.shape[1] + dx for dy, dx in offs]
+                want = _reference_dist(pad, cpad, half, at[0], at[1], at[2], at[3], offs)
+                best, weight = inpaint._dist(P, C, t, now, flat)
+                np.testing.assert_array_equal(best, want)
+                # giving up early on a losing candidate never changes who wins, or the winner's score
+                full = _reference_dist(pad, cpad, half, at[0], at[1], at[4], at[5], offs)
+                won, score = inpaint._improve(P, C, t, cand, flat, weight, best)
+                np.testing.assert_array_equal(won, np.flatnonzero(full < want))
+                np.testing.assert_array_equal(score, full[won])
 
     def test_fill_is_deterministic_and_keeps_known_paint(self):
         img, hole = self._picture()
@@ -75,6 +90,37 @@ class PatchFill(unittest.TestCase):
         np.testing.assert_array_equal(a, b)
         np.testing.assert_array_equal(a[~hole], img[~hole])
         self.assertTrue(np.isfinite(a).all())
+
+
+class Cut(unittest.TestCase):
+    """A small plan through the whole cut: the cache and the crops must not show in the result."""
+
+    def _cut(self, folder):
+        plan = {"image": "in.png", "out": "work", "base": "back", "layers": [
+            {"id": "red", "parts": [{"poly": [[30, 30], [70, 28], [72, 66], [32, 68]]}]},
+            {"id": "blue", "feather": 2, "parts": [{"poly": [[60, 50], [110, 52], [108, 84], [62, 80]]}],
+             "fill": {"method": "smooth", "avoid": ["red"]}}]}
+        man = layers.build(plan, folder, log=lambda m: None)
+        files = {}
+        for base, _, names in os.walk(os.path.join(folder, "work")):
+            for name in names:
+                if not name.endswith(".npz"):
+                    with open(os.path.join(base, name), "rb") as f:
+                        files[name] = f.read()
+        return man, files
+
+    def test_cold_equals_warm_and_rest_is_the_picture(self):
+        y, x = np.mgrid[0:96, 0:128].astype(np.float32)
+        img = np.stack([x / 160, y / 120, 0.4 + 0.2 * np.sin(x / 9)], -1)
+        img[30:68, 30:72] = (0.8, 0.2, 0.2)
+        img[52:82, 60:110] = (0.2, 0.2, 0.8)
+        with tempfile.TemporaryDirectory() as folder:
+            io.save_image(img, os.path.join(folder, "in.png"))
+            man, cold = self._cut(folder)
+            _, warm = self._cut(folder)
+        self.assertEqual(cold, warm)
+        self.assertIn("layer-blue.jpg", cold)
+        self.assertLess(man["rest_error"]["mean"], 0.005)
 
 
 if __name__ == "__main__":

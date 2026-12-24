@@ -65,7 +65,9 @@ def _avoid_mask(shape, names, built, planned, scale):
         previous = [b for b in built if b["id"] == name]
         if previous:
             for b in previous:
-                mask |= io.dilate(b["alpha"] > 0.05, 3)
+                lifted = np.zeros(shape[:2], dtype=bool)
+                lifted[b["at"]] = b["alpha"] > 0.05
+                mask |= io.dilate(lifted, 3)
         else:
             for other in planned:
                 if other["id"] == name:
@@ -249,19 +251,24 @@ def solve_on_plate(P, alpha0, B, hole, confidence=0.0, regularization=0.04):
     alpha = np.where(hole, alpha0, 0).clip(0,1).astype(np.float32)
     if np.array_equal(P,B):
         return P.astype(np.float32).copy(), P.astype(np.float32).copy(), alpha
-    a = alpha[...,None]
-    prior = _foreground_prior(P, alpha)
+    # Outside the hole both halves are the observed picture, so only its box is solved.
+    at = io.support(hole, 1)
+    colour, plate = P.astype(np.float32).copy(), P.astype(np.float32).copy()
+    if at is None:
+        return colour, plate, alpha
+    P, B, a, inside = P[at], B[at], alpha[at][...,None], hole[at][...,None]
+    prior = _foreground_prior(P, a[...,0])
     # When the fill already equals observed paint, F=P is a feasible split.
     # Fade the prior continuously there; an equality special case would make
     # infinitesimal plate noise produce discontinuous foreground fringes.
     disagreement = np.abs(P-B).max(-1)[...,None]
     weight = regularization*(1-confidence)*(1-a)**2*io.smoothstep(0,0.02,disagreement)
     den = a*a+weight
-    colour = np.divide(a*(P-(1-a)*B)+weight*prior,den,
+    solved = np.divide(a*(P-(1-a)*B)+weight*prior,den,
                        out=prior.copy(),where=den>1e-9).clip(0,1)
-    colour = np.where((a>=0.999) | (a<=0), P, colour)
-    plate = np.where(hole[...,None], B, P)
-    return colour.astype(np.float32), plate.astype(np.float32), alpha
+    colour[at] = np.where((a>=0.999) | (a<=0), P, solved)
+    plate[at] = np.where(inside, B, P)
+    return colour, plate, alpha
 
 
 def _surface_map(spec, shape, s):
@@ -566,7 +573,8 @@ def build(plan, plan_dir, log=print):
         out = os.path.normpath(os.path.join(plan_dir, out))
     os.makedirs(os.path.join(out, "layers"), exist_ok=True)
     os.makedirs(os.path.join(out, "cache"), exist_ok=True)
-    os.makedirs(os.path.join(out, "review"), exist_ok=True)
+    review_dir = os.path.join(out, "review")
+    os.makedirs(review_dir, exist_ok=True)
     _CONTEXT["plan_dir"] = plan_dir
 
     # One normalizing open gives both the full size after orientation and the pixels
@@ -588,7 +596,8 @@ def build(plan, plan_dir, log=print):
     manifest = {"source_size": [full[0], full[1]], "size": [W, H], "scale": s,
                 "normalization": "EXIF orientation, embedded ICC to sRGB, source alpha retained",
                 "source_has_transparency": bool((orig_alpha<1).any()), "cut_version": CUT_VERSION, "layers": []}
-    built = []
+    built = []                       # each lift cropped to its own support: full frames would add up to the peak memory
+    lifted = np.zeros((H, W), bool)  # everything earlier peels took
     surf_labels, surf_names, surf_tex = _surface_map(plan.get("surfaces"), (H, W), s)
     if surf_labels is not None:
         _save_surfaces_review(orig, surf_labels, surf_names, os.path.join(out, "review", "surfaces.jpg"))
@@ -769,10 +778,7 @@ def build(plan, plan_dir, log=print):
         if plate_stats is not None:
             # Prior masks may change while RGB/coverage stay identical. Reuse
             # the cut but recompute this context-dependent diagnostic each run.
-            previous = np.zeros((H,W),bool)
-            for b in built:
-                previous |= b["alpha"] > 0.004
-            plate_stats["overlap_previous_lifts_pixels"] = int((hole&previous).sum())
+            plate_stats["overlap_previous_lifts_pixels"] = int((hole&lifted).sum())
         blend, pigment_stats = "normal", None
         if spec.get("pigment") not in (None, False):     # true or an options object, {} included
             # A mark that will leave its ground must carry its paint, not the
@@ -873,8 +879,11 @@ def build(plan, plan_dir, log=print):
         rgba = np.concatenate([fg[y0:y1, x0:x1], render_alpha[y0:y1, x0:x1, None]], axis=-1)
         name = "layers/%s.%s" % (lid, fmt)
         io.save_image(rgba, os.path.join(out, name), quality=plan.get("quality", 92))
-        built.append({"id": lid, "alpha": render_alpha, "before": plate, "after": new_plate, "fg": fg,
-                      "before_alpha": plate_alpha, "after_alpha": next_alpha, "rect": [x0, y0, x1 - x0, y1 - y0],
+        rect = [x0, y0, x1 - x0, y1 - y0]
+        _review_layer(lid, rect, blend, fg, render_alpha, (plate, plate_alpha), (new_plate, next_alpha), review_dir)
+        lifted |= render_alpha > 0.004
+        at = io.support(render_alpha > 0)      # all coverage, fainter than the exported box too
+        built.append({"id": lid, "at": at, "alpha": render_alpha[at].copy(), "fg": fg[at].copy(), "rect": rect,
                       "blend": blend})
         entry = {"id": lid, "src": name, "rect": [x0, y0, x1 - x0, y1 - y0],
                  "area": int((alpha > 0.5).sum()), "reveal":envelope,
@@ -895,15 +904,15 @@ def build(plan, plan_dir, log=print):
     manifest["layers"].append({"id": plan.get("base", "base"), "src": base_name, "rect": [0, 0, W, H], "area": W * H})
     manifest["layers"].reverse()          # back to front, the order a renderer draws them
 
-    # rest check: stack everything back and compare with the picture
+    # rest check: stack everything back and compare with the picture (outside its support a layer changes nothing)
     comp, comp_alpha = plate*plate_alpha[...,None], plate_alpha.copy()
     for b in reversed(built):
-        a3 = b["alpha"][..., None]
-        if b.get("blend") == "multiply":
-            comp = comp * (1 - a3 * (1 - b["fg"]))
+        at, a3 = b["at"], b["alpha"][..., None]
+        if b["blend"] == "multiply":
+            comp[at] = comp[at] * (1 - a3 * (1 - b["fg"]))
             continue
-        comp = b["fg"] * a3 + comp * (1 - a3)
-        comp_alpha = b["alpha"] + comp_alpha*(1-b["alpha"])
+        comp[at] = b["fg"] * a3 + comp[at] * (1 - a3)
+        comp_alpha[at] = b["alpha"] + comp_alpha[at]*(1-b["alpha"])
     manifest["rest_error"] = _rest_metrics(comp,comp_alpha,orig,orig_alpha)
     manifest["rest_clusters"] = _rest_clusters(comp, orig * orig_alpha[..., None],
                                                os.path.join(out, "review", "rest-residual.png"))
@@ -913,7 +922,8 @@ def build(plan, plan_dir, log=print):
 
     with open(os.path.join(out, "layers.json"), "w") as f:
         json.dump(manifest, f, indent=1)
-    review(orig, built, plate, os.path.join(out, "review"), s, log,orig_alpha,plate_alpha)
+    _review_overview(built, (orig, orig_alpha), (plate, plate_alpha), review_dir)
+    log("review sheets in %s" % review_dir)
     return manifest
 
 
@@ -931,57 +941,63 @@ def _roi(alpha, hole, before, after):
 
 # ---------------------------------------------------------------- review sheets
 
-def review(orig, built, base, out_dir, s, log=print, orig_alpha=None, base_alpha=None):
-    """Pictures for the agent to look at: is each cut right, is each fill clean?"""
-    H, W = orig.shape[:2]
-    backdrop = io.checker(H,W)
-    def shown(rgb,alpha):
-        return rgb if alpha is None else rgb*alpha[...,None]+backdrop*(1-alpha[...,None])
-    # 1. overview: every layer's outline on the picture
-    ov = Image.fromarray(io.to_u8(shown(orig,orig_alpha) * 0.75 + 0.25))
-    d = ImageDraw.Draw(ov)
+# Pictures for the agent to look at: is each cut right, is each fill clean?
+
+def _shown(state, box=None):
+    """A (colour, coverage) pair as it is shown: transparent parts over the checkerboard."""
+    rgb, alpha = state
+    at = (slice(None), slice(None)) if box is None else (slice(box[1], box[3]), slice(box[0], box[2]))
+    if (alpha[at] == 1).all():
+        return rgb[at]
+    a3 = alpha[at][..., None]
+    return rgb[at] * a3 + io.checker(*alpha.shape)[at] * (1 - a3)
+
+
+def _review_overview(built, picture, base, out_dir):
+    """Every layer's outline on the picture, and what is left at the back."""
+    H, W = picture[1].shape
+    arr = io.to_u8(_shown(picture) * 0.75 + 0.25)
     palette = [(255, 60, 60), (40, 200, 255), (255, 210, 0), (120, 255, 90), (255, 110, 230),
                (255, 150, 40), (150, 130, 255), (0, 240, 190)]
-    arr = np.asarray(ov).copy()
     for i, b in enumerate(built):
-        edge = io.dilate(io.contour(b["alpha"] > 0.5), max(1.0, W / 900.0))
-        arr[edge] = palette[i % len(palette)]
+        inside = np.zeros((H, W), bool)
+        inside[b["at"]] = b["alpha"] > 0.5
+        arr[io.dilate(io.contour(inside), max(1.0, W / 900.0))] = palette[i % len(palette)]
     ov = Image.fromarray(arr)
     d = ImageDraw.Draw(ov)
     for i, b in enumerate(built):
         x, y, w, h = b["rect"]
         io.label(d, (x + 4, y + 4), b["id"], size=max(13, W // 80), fg=(0, 0, 0), bg=palette[i % len(palette)])
     _save_fit(ov, os.path.join(out_dir, "overview.jpg"), 1568)
+    _save_fit(Image.fromarray(io.to_u8(_shown(base))), os.path.join(out_dir, "base.jpg"), 1568)
 
-    # 2. per layer: outline on the picture | the lifted layer | what is left behind
-    for b in built:
-        x, y, w, h = b["rect"]
-        pad = int(max(24, 0.2 * max(w, h)))
-        x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
-        crop = shown(b["before"],b.get("before_alpha"))[y0:y1, x0:x1]
-        a = b["alpha"][y0:y1, x0:x1]
-        p1 = io.to_u8(crop).copy()
-        edge = io.contour(a > 0.5)
-        p1[io.dilate(edge, 1.2)] = (0, 0, 0)
-        p1[edge] = (0, 255, 255)
-        a3 = a[..., None]
-        if b.get("blend") == "multiply":       # a glaze: show it darkening the checkerboard, as it will darken any ground
-            p2 = io.to_u8(io.checker(y1 - y0, x1 - x0) * (1 - a3 * (1 - b["fg"][y0:y1, x0:x1])))
-        else:
-            p2 = io.to_u8(b["fg"][y0:y1, x0:x1] * a3 + io.checker(y1 - y0, x1 - x0) * (1 - a3))
-        p3 = io.to_u8(shown(b["after"],b.get("after_alpha"))[y0:y1, x0:x1])
-        gap = np.full((y1 - y0, 6, 3), 255, dtype=np.uint8)
-        sheet = Image.fromarray(np.concatenate([p1, gap, p2, gap, p3], axis=1))
-        scale = min(3.0, max(1.0, 520.0 / max(1, (y1 - y0))))
-        if scale > 1.01:
-            sheet = sheet.resize((int(sheet.width * scale), int(sheet.height * scale)), Image.LANCZOS)
-        d = ImageDraw.Draw(sheet)
-        io.label(d, (6, 6), "%s  | outline on picture | lifted layer | left behind (filled)" % b["id"], size=15)
-        _save_fit(sheet, os.path.join(out_dir, "layer-%s.jpg" % b["id"]), 1800)
-        # the same "left behind" at full size, to zoom into with `look --box`
-        Image.fromarray(io.to_u8(shown(b["after"],b.get("after_alpha")))).save(os.path.join(out_dir, "plate-after-%s.jpg" % b["id"]), "JPEG", quality=92)
-    _save_fit(Image.fromarray(io.to_u8(shown(base,base_alpha))), os.path.join(out_dir, "base.jpg"), 1568)
-    log("review sheets in %s" % out_dir)
+
+def _review_layer(lid, rect, blend, fg, alpha, before, after, out_dir):
+    """One lift: outline on the picture | the lifted layer | what is left behind."""
+    H, W = alpha.shape
+    x, y, w, h = rect
+    pad = int(max(24, 0.2 * max(w, h)))
+    box = x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+    a = alpha[y0:y1, x0:x1]
+    p1 = io.to_u8(_shown(before, box))
+    edge = io.contour(a > 0.5)
+    p1[io.dilate(edge, 1.2)] = (0, 0, 0)
+    p1[edge] = (0, 255, 255)
+    a3, paint, ground = a[..., None], fg[y0:y1, x0:x1], io.checker(y1 - y0, x1 - x0)
+    if blend == "multiply":       # a glaze: show it darkening the checkerboard, as it will darken any ground
+        p2 = io.to_u8(ground * (1 - a3 * (1 - paint)))
+    else:
+        p2 = io.to_u8(paint * a3 + ground * (1 - a3))
+    left = io.to_u8(_shown(after))
+    gap = np.full((y1 - y0, 6, 3), 255, dtype=np.uint8)
+    sheet = Image.fromarray(np.concatenate([p1, gap, p2, gap, left[y0:y1, x0:x1]], axis=1))
+    scale = min(3.0, max(1.0, 520.0 / max(1, (y1 - y0))))
+    if scale > 1.01:
+        sheet = sheet.resize((int(sheet.width * scale), int(sheet.height * scale)), Image.LANCZOS)
+    io.label(ImageDraw.Draw(sheet), (6, 6), "%s  | outline on picture | lifted layer | left behind (filled)" % lid, size=15)
+    _save_fit(sheet, os.path.join(out_dir, "layer-%s.jpg" % lid), 1800)
+    # the same "left behind" at full size, to zoom into with `look --box`
+    Image.fromarray(left).save(os.path.join(out_dir, "plate-after-%s.jpg" % lid), "JPEG", quality=92)
 
 
 def _save_fit(im, path, max_side):
