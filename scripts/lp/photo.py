@@ -374,6 +374,12 @@ def _lens_fit(sides, c, R):
 
 # ---------------------------------------------------------------- edges on the detection copy
 
+def _shrunk(rgb8, size):
+    """The 8-bit RGB picture at another size, Lanczos: a band at a time, since Pillow holds a whole one at 4 bytes a px."""
+    return Image.merge("RGB", [Image.fromarray(np.ascontiguousarray(rgb8[..., ch])).resize(size, Image.LANCZOS)
+                               for ch in range(3)])
+
+
 def _small(rgb8):
     """The detection copy (float, longer side DETECT) of the 8-bit working picture, and its scale."""
     H, W = rgb8.shape[:2]
@@ -381,8 +387,7 @@ def _small(rgb8):
     if s >= 1.0:
         return rgb8.astype(np.float32) / 255.0, 1.0
     size = (max(1, int(round(W * s))), max(1, int(round(H * s))))
-    im = Image.fromarray(rgb8).resize(size, Image.LANCZOS)
-    return np.asarray(im, np.float32) / 255.0, size[0] / float(W)
+    return np.asarray(_shrunk(rgb8, size), np.float32) / 255.0, size[0] / float(W)
 
 
 def _u8(a, rows=256):
@@ -1265,23 +1270,37 @@ def _field_grid(field, size, n=41):
     return (mean / np.exp(pred(np.c_[gu.ravel(), gv.ravel()]))).reshape(ny, nx).astype(np.float32)
 
 
-def _warp(lin, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), photo_size=None):
-    """Resample linear RGB onto the output rectangle (size w, h). Hinv maps output px to undistorted input px.
+def _spline(plane, pool, chunk=512):
+    """ndi.spline_filter(plane, order=3, output=float32, mode="mirror") in place of plane, a band of lines per thread:
+    the filter runs along one axis and then the other, and no line depends on its neighbours."""
+    h, w = plane.shape
+
+    def down(x):
+        plane[:, x:x + chunk] = ndi.spline_filter1d(plane[:, x:x + chunk], 3, 0, np.float32, "mirror")
+
+    def across(y):
+        plane[y:y + chunk] = ndi.spline_filter1d(plane[y:y + chunk], 3, 1, np.float32, "mirror")
+    list(pool.map(down, range(0, w, chunk)))
+    list(pool.map(across, range(0, h, chunk)))
+    return plane
+
+
+def _warp(plane, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), photo_size=None):
+    """Resample linear RGB onto the output rectangle (size w, h) and return it as 8-bit sRGB, with the masks of the
+    output px that fall inside the whole photo and of those that went past white. Hinv maps output px to undistorted
+    input px.
 
     Interpolating cubic spline, clamped to the four nearest input pixels so no ringing halo appears; the output is
-    sized so that nowhere is the input shrunk, so no prefilter is needed. post(chunk, y0) gets each block of rows
-    (output rows y0...) to apply the light and colour correction. Blocks run in threads (scipy releases the GIL).
-    lin may be a crop of the photo starting at offset; valid marks output px that fall inside the whole photo."""
-    h0, w0 = lin.shape[:2]
+    sized so that nowhere is the input shrunk, so no prefilter is needed. plane(ch) gives one linear channel, a fresh
+    float32 array: one at a time, so a large photo is never in memory whole as floats. post(chunk, y0, ch) gets each
+    block of rows (output rows y0...) to apply the light and colour correction. Blocks run in threads (scipy releases
+    the GIL). The planes may be a crop of the photo starting at offset."""
     Wo, Ho = size
     ox, oy = offset
-    Wp, Hp = photo_size or (w0, h0)
     workers = max(1, min(8, os.cpu_count() or 1))
-    with ThreadPoolExecutor(workers) as pool:
-        coef = list(pool.map(lambda ch: ndi.spline_filter(lin[..., ch], order=3, output=np.float32, mode="mirror"),
-                             range(3)))
-    out = np.empty((Ho, Wo, 3), np.float32)
+    out = np.empty((Ho, Wo, 3), np.uint8)
     valid = np.ones((Ho, Wo), bool)
+    over = np.zeros((Ho, Wo), bool)
     us = np.arange(Wo, dtype=np.float64) + 0.5
 
     def block(y0):
@@ -1293,22 +1312,29 @@ def _warp(lin, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), pho
         xs, ys = X / Z, Y / Z
         if k1:
             xs, ys = _distort(xs, ys, k1, c, R)
-        valid[y0:y1] = (xs > -0.5) & (xs < Wp + 0.5) & (ys > -0.5) & (ys < Hp + 0.5)
+        if ch == 0:
+            Wp, Hp = photo_size or (w0, h0)
+            valid[y0:y1] = (xs > -0.5) & (xs < Wp + 0.5) & (ys > -0.5) & (ys < Hp + 0.5)
         ix, iy = xs - ox - 0.5, ys - oy - 0.5
         fx = np.clip(np.floor(ix).astype(np.int32), 0, w0 - 2)
         fy = np.clip(np.floor(iy).astype(np.int32), 0, h0 - 2)
-        co = [iy.astype(np.float32), ix.astype(np.float32)]
-        for ch in range(3):
-            v = ndi.map_coordinates(coef[ch], co, order=3, mode="mirror", prefilter=False, output=np.float32)
-            a, b = lin[fy, fx, ch], lin[fy, fx + 1, ch]
-            cc, d = lin[fy + 1, fx, ch], lin[fy + 1, fx + 1, ch]
-            out[y0:y1, :, ch] = np.clip(v, np.minimum(np.minimum(a, b), np.minimum(cc, d)),
-                                        np.maximum(np.maximum(a, b), np.maximum(cc, d)))
+        v = ndi.map_coordinates(coef, [iy.astype(np.float32), ix.astype(np.float32)], order=3, mode="mirror",
+                                prefilter=False, output=np.float32)
+        a, b = lin[fy, fx], lin[fy, fx + 1]
+        cc, d = lin[fy + 1, fx], lin[fy + 1, fx + 1]
+        v = np.clip(v, np.minimum(np.minimum(a, b), np.minimum(cc, d)), np.maximum(np.maximum(a, b), np.maximum(cc, d)))
         if post is not None:
-            post(out[y0:y1], y0)
+            post(v, y0, ch)
+        over[y0:y1] |= v > 1.0
+        out[y0:y1, :, ch] = _to_srgb8(v)
     with ThreadPoolExecutor(workers) as pool:
-        list(pool.map(block, range(0, Ho, rows)))
-    return out, valid
+        for ch in range(3):
+            lin = plane(ch)
+            h0, w0 = lin.shape
+            coef = _spline(lin.copy(), pool)
+            list(pool.map(block, range(0, Ho, rows)))
+            del lin, coef
+    return out, valid, over
 
 
 # ---------------------------------------------------------------- checks
@@ -1428,8 +1454,7 @@ def _review(path, photo, quads, evid, boxes, result, change, rep):
 
     def fit(a):
         s = Hh / float(a.shape[0])
-        im = Image.fromarray(a if a.dtype == np.uint8 else io.to_u8(a))
-        return im.resize((max(1, int(round(a.shape[1] * s))), Hh), Image.LANCZOS), s
+        return _shrunk(a, (max(1, int(round(a.shape[1] * s))), Hh)), s
     p1, s1 = fit(photo)
     d = ImageDraw.Draw(p1)
     if evid is not None and len(evid):           # a sample of the evidence cells, so the photo stays visible
@@ -1770,7 +1795,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     t0 = time.time()
     pix, _ = io.load_u8(photo)         # 8-bit levels: a quarter of the memory of floats
     translucent = pix.shape[-1] == 4 and bool((pix[..., 3] < 255).any())
-    rgb = pix[..., :3].copy()
+    rgb = pix[..., :3].copy() if pix.shape[-1] == 4 else pix
     del pix
     H, W = rgb.shape[:2]
     cam = camera(photo, (W, H))
@@ -2030,9 +2055,11 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         s_cap = max_side / float(max(Wo, Ho))
         Wr, Hr = max(8, int(round(Wo * s_cap))), max(8, int(round(Ho * s_cap)))
         wi, hi = max(2, int(round((x1 - x0) * s_cap))), max(2, int(round((y1 - y0) * s_cap)))
-        lin_in = np.dstack([np.asarray(Image.fromarray(_to_lin(np.ascontiguousarray(crop[..., ch]))).resize(
-            (wi, hi), Image.LANCZOS), np.float32) for ch in range(3)])
-        np.clip(lin_in, 0, None, out=lin_in)
+
+        def plane(ch):
+            lin = np.array(Image.fromarray(_to_lin(np.ascontiguousarray(crop[..., ch]))).resize(
+                (wi, hi), Image.LANCZOS), np.float32)
+            return np.clip(lin, 0, None, out=lin)
         sx, sy = wi / float(x1 - x0), hi / float(y1 - y0)
         Hinv = np.diag([sx, sy, 1.0]) @ Hinv @ np.diag([Wo / float(Wr), Ho / float(Hr), 1.0])
         cw, Rw = (c0[0] * sx, c0[1] * sy), R0 * math.sqrt(sx * sy)
@@ -2040,18 +2067,17 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         Wo, Ho = Wr, Hr
         rep["perspective"]["capped"] = max_side
     else:
-        lin_in = _to_lin(crop)
-    del crop
+        def plane(ch):
+            return _to_lin(crop[..., ch])
     if grid is not None:
         Mx = _lerp_weights(np.arange(Wo) + 0.5, grid.shape[1], Wo).T.copy()
         My = _lerp_weights(np.arange(Ho) + 0.5, grid.shape[0], Ho)
 
-    def post(chunk, y0_):
+    def post(chunk, y0_, ch):
         if grid is not None:
-            chunk *= ((My[y0_:y0_ + len(chunk)] @ grid) @ Mx)[..., None]
-        chunk *= mul
-    res_lin, valid = _warp(lin_in, Hinv, (Wo, Ho), k1, cw, Rw, post=post, offset=off, photo_size=psize)
-    del lin_in
+            chunk *= (My[y0_:y0_ + len(chunk)] @ grid) @ Mx
+        chunk *= mul[ch]
+    a8, valid, over = _warp(plane, Hinv, (Wo, Ho), k1, cw, Rw, post=post, offset=off, photo_size=psize)
     # how sharp the work's boundary is, at the working size (prepare's 1600 px): working px per photo px is the
     # output's own scale (its nearest part keeps the photo's pixels, times the cap) times the working reduction
     work_frac = min(1.0, WORK / float(max(Wo, Ho)))
@@ -2062,12 +2088,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     trim = int(np.clip(round(1 + 0.6 * (float(np.median(known)) / work_frac if known else 1.0)), 1, 4)) \
         if not identity else 0
     if trim and min(Wo, Ho) > 8 * trim:
-        res_lin, valid = res_lin[trim:-trim, trim:-trim], valid[trim:-trim, trim:-trim]
+        a8, valid, over = (m[trim:-trim, trim:-trim] for m in (a8, valid, over))
     else:
         trim = 0
-    clipped = float((res_lin.max(-1) > 1.0).mean())
-    a8 = _to_srgb8(res_lin)
-    del res_lin
+    clipped = float(over.mean())
     Ho2, Wo2 = a8.shape[:2]
     if out is not None:
         if not out.lower().endswith(".png"):

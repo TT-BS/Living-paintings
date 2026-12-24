@@ -56,7 +56,12 @@ def normalized_image(path):
             if not _NO_DECODER.search(str(exc)):
                 raise
             return _via_imageio(path, exc)
-        im = ImageOps.exif_transpose(source)
+        # Every step below makes another full-size picture (195 MB for a 48 MP photo), so none is made without need
+        # and each is let go as soon as the next exists.
+        im = source
+        if source.getexif().get(0x0112, 1) != 1:
+            im = ImageOps.exif_transpose(source)
+            source.close()
         profile = im.info.get("icc_profile")
         has_alpha = "A" in im.getbands() or "transparency" in im.info
         if source.format == "PNG" and "transparency" in im.info and im.mode != "P":
@@ -78,12 +83,26 @@ def normalized_image(path):
                     renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
             except Exception as exc:
                 raise ValueError("cannot normalize embedded ICC profile for %s: %s" % (path, exc)) from exc
-        else:
+        elif colour.mode != "RGB":
             colour = colour.convert("RGB")
+        del im
         if alpha is not None:
             colour.putalpha(alpha)
-        # frombytes deliberately removes EXIF, ICC and incidental source info.
-        return Image.frombytes(colour.mode, colour.size, colour.tobytes())
+        # A new picture that takes over the pixels alone deliberately leaves EXIF, ICC and incidental source info behind.
+        clean = Image.new(colour.mode, colour.size)
+        clean.paste(colour)
+        return clean
+
+
+def _pixels(im, rows=256):
+    """np.asarray(im), filled a block of rows at a time: Pillow's own way holds the whole picture three times over."""
+    out = None
+    for y in range(0, im.height, rows):
+        part = np.asarray(im.crop((0, y, im.width, min(im.height, y + rows))))
+        if out is None:
+            out = np.empty((im.height,) + part.shape[1:], part.dtype)
+        out[y:y + rows] = part
+    return out
 
 
 def _key_alpha(im, path):
@@ -330,7 +349,7 @@ def load_u8(path, max_side=None):
         scale = max_side / float(max(im.size))
         size = (max(1, int(round(im.size[0] * scale))), max(1, int(round(im.size[1] * scale))))
         im = im.resize(size, Image.LANCZOS)
-    return np.asarray(im), scale
+    return _pixels(im), scale
 
 
 def load_image(path, max_side=None):
