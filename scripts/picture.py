@@ -43,9 +43,10 @@ def _need():
 
 
 def cmd_prepare(a):
+    from PIL import Image
     from lp import imgops as io
     try:
-        rgb, s = io.load_image(a.source, a.max)
+        rgb, s = io.load_u8(a.source, a.max)
     except (OSError, ValueError) as e:  # unreadable, damaged or unsupported: one clear line, no traceback
         print(_j({"error": str(e)}))
         sys.exit(2)
@@ -54,7 +55,7 @@ def cmd_prepare(a):
         rgb = rgb[y0:y1, x0:x1]
     os.makedirs(a.out, exist_ok=True)
     dst = os.path.join(a.out, "picture.png")
-    io.save_image(rgb, dst)
+    io.save_image(Image.fromarray(rgb), dst)       # the decoded levels themselves, without a trip through floats
     print(_j({"picture": dst, "size": [rgb.shape[1], rgb.shape[0]], "scale_from_source": s}))
 
 

@@ -7,6 +7,7 @@ Writes two forms:
                      and is what the frame-capture tool loads)
 """
 import base64
+import html
 import io as _io
 import json
 import os
@@ -223,6 +224,11 @@ def light_map(spec, size, picture=None):
     return img, prev
 
 
+def _script_json(value):
+    """JSON inside a <script>: a "</script>" or "<!--" in some name must not end or swallow the page's own."""
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def _uri(data, mime):
     return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
 
@@ -384,7 +390,7 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
         with open(os.path.join(site, "hooks.js"), "w", encoding="utf-8") as f:
             f.write(reg)
 
-    title = title or "Living picture"
+    title, alt = html.escape(title or "Living picture"), html.escape(alt)
     W, H = scene["size"]
     served = ('%s<script src="living-picture.js"></script>\n<script>\n'
               'fetch("scene.json").then(function(r){return r.json()}).then(function(scene){'
@@ -396,7 +402,7 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     inline = ("<script>\n%s\n</script>\n<script>\n%svar scene=%s;\nvar assets=%s;\n"
               "assets['picture.png']=document.querySelector('#picture > img').src;\n"
               "window.__lp=LivingPicture.mount('#picture',scene,{assets:assets,motion:(/[?&]force/.test(location.search)?'force':undefined)});\n</script>"
-              % (js, reg, json.dumps(scene, ensure_ascii=False), json.dumps(assets)))
+              % (js, reg, _script_json(scene), _script_json(assets)))
     single = os.path.join(out_dir, "index.html")
     with open(single, "w", encoding="utf-8") as f:
         f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline))

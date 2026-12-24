@@ -17,6 +17,8 @@ It is a repair, not a recovery of hidden truth: look at the review sheet (before
 the display size and at 4x before animating.
 """
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -101,16 +103,45 @@ def _text_strokes(sub, size=7):
     size must exceed twice the stroke width (larger type, larger size)."""
     L = sub @ W3
     S = sub.max(-1) - sub.min(-1)
-    top = L - ndi.median_filter(L, size=int(size) | 1)
-    return (top > 0.05) & (S < 0.22) & (L > max(0.55, float(np.percentile(L, 97)) - 0.14))
+    light = (S < 0.22) & (L > max(0.55, float(np.percentile(L, 97)) - 0.14))
+    return light & (L - _median_near(L, light, int(size) | 1) > 0.05)
 
 
-def _refine_pill(img, rect, reach=5):
+def _median_near(L, wanted, size, tile=96):
+    """ndi.median_filter(L, size), computed only on the tiles that hold a wanted pixel (elsewhere L itself). The
+    median is by far the slowest step on a large picture, and most of a painting is no candidate for white type."""
+    out = L.copy()
+    r = size // 2
+    H, W = L.shape
+    if min(H, W) <= r:                         # the window reflects more than once: leave it to the plain filter
+        return ndi.median_filter(L, size=size)
+    padded = np.pad(L, r, mode="symmetric")    # ndimage's default "reflect" border
+
+    def fill(corner):
+        y, x = corner
+        h, w = wanted[y:y + tile, x:x + tile].shape
+        med = ndi.median_filter(padded[y:y + h + 2 * r, x:x + w + 2 * r], size=size)
+        out[y:y + h, x:x + w] = med[r:r + h, r:r + w]
+    todo = [(y, x) for y in range(0, H, tile) for x in range(0, W, tile) if wanted[y:y + tile, x:x + tile].any()]
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:       # the filter lets other threads run
+        list(pool.map(fill, todo))
+    return out
+
+
+def _open_disc(blob, k):
+    """Binary opening with a disc of radius k, by distances: the cost does not grow with the disc."""
+    inside = ndi.distance_transform_edt(np.pad(blob, 1))[1:-1, 1:-1] > k
+    if not inside.any():
+        return inside
+    return ndi.distance_transform_edt(~inside) <= k
+
+
+def _refine_pill(img, rect, reach=5, L=None):
     """Snap a rough pill box to the pill's crisp edges: straight top and bottom (light below / above), round ends.
     Brightness thresholds merge with light paint next to the pill; its rendered edge does not. An edge moves only
-    where a clear step is found."""
+    where a clear step is found. L: the whole picture's lightness, when the caller has it."""
     H, W = img.shape[:2]
-    L = img @ W3
+    L = img @ W3 if L is None else L
     x0, y0, x1, y1 = [int(v) for v in rect]
     for _ in range(1):
         h = max(8, y1 - y0)
@@ -151,13 +182,13 @@ def _refine_pill(img, rect, reach=5):
     return [max(0, x0), max(0, y0), min(W, x1), min(H, y1)]
 
 
-def _verify_pill(img, search):
+def _verify_pill(img, search, L=None):
     """Refine a candidate and check it is a pill with knocked-out glyphs: (rect, stadium fit, glyph share) or None."""
     try:
         rect, g, b = _find_pill(img, search)
     except ValueError:
         return None
-    rect = _refine_pill(img, rect)
+    rect = _refine_pill(img, rect, L=L)
     x0, y0, x1, y1 = rect
     h, w = y1 - y0, x1 - x0
     if h < 10 or not 1.6 <= w / max(1, h) <= 3.8 or b - g < 0.04:
@@ -227,12 +258,31 @@ def _line_under(img, rect):
     return [start + wx0, by0 + wy0, end + wx0, by1 + wy0], int(len(chain))
 
 
+def _convolve_same(pairs):
+    """scipy.signal.fftconvolve(a, kernel flipped, "same") for (a, kernel) pairs of one shape, sharing the transforms of
+    a picture or kernel that comes up twice, on all cores."""
+    from scipy import fft
+    a, k = pairs[0]
+    full = [n + m - 1 for n, m in zip(a.shape, k.shape)]
+    fast = [fft.next_fast_len(n, True) for n in full]
+    y, x = [(f - n) // 2 for f, n in zip(full, a.shape)]
+    seen, out = {}, []
+
+    def forward(m, flip):
+        if id(m) not in seen:
+            seen[id(m)] = fft.rfftn(m[::-1, ::-1] if flip else m, fast, workers=-1)
+        return seen[id(m)]
+    for a, k in pairs:
+        whole = fft.irfftn(forward(a, False) * forward(k, True), fast, workers=-1)
+        out.append(whole[y:y + a.shape[0], x:x + a.shape[1]].copy())
+    return out
+
+
 def detect(img):
     """Find the share-platform mark: pill candidates by shape (light inside compared with a ring round it, stadiums
     of several sizes, in the lower right), each verified as a pill with knocked-out glyphs AND confirmed by an ID
     text line directly under it, right-aligned. Both are required, so neither a light patch of paint nor a light
     signature is taken for a watermark. Returns (pill_search, line_search, info) or None."""
-    from scipy.signal import fftconvolve
     H, W = img.shape[:2]
     x0, y0 = int(W * 0.40), int(H * 0.60)
     sub = img[y0:, x0:]
@@ -250,8 +300,8 @@ def detect(img):
                 np.asarray(_stadium(k, [5, 5, 5 + w, 5 + h], grow=1.0), np.float32)
             inner /= inner.sum()
             ring /= max(1.0, ring.sum())
-            score = (fftconvolve(L, inner[::-1, ::-1], mode="same") - fftconvolve(L, ring[::-1, ::-1], mode="same")
-                     - 2.0 * np.maximum(0, fftconvolve(S, inner[::-1, ::-1], mode="same") - 0.12))
+            light, around, tint = _convolve_same([(L, inner), (L, ring), (S, inner)])
+            score = light - around - 2.0 * np.maximum(0, tint - 0.12)
             peaks = (score == ndi.maximum_filter(score, size=(h, w))) & (score > 0.03)
             for py, px in zip(*np.nonzero(peaks)):
                 cands.append((float(score[py, px]), int(px - w // 2) + x0, int(py - h // 2) + y0, w, h))
@@ -271,6 +321,7 @@ def detect(img):
                 lx1, ly0 = sl[1].stop + xb, sl[0].start + yb
                 boxes.append([max(0, lx1 - 8 * h), max(0, ly0 - 5 * h), min(W, lx1 + 2 * h), max(1, ly0)])
     seen = []
+    whole = img @ W3
     for c in [(None, b) for b in boxes] + [(sc, [max(0, cx - 8), max(0, cy - 8), min(W, cx + w + 8), min(H, cy + h + 8)])
                                            for sc, cx, cy, w, h in cands[:200]]:
         sc, search = c
@@ -278,7 +329,7 @@ def detect(img):
         if any(abs(key[0] - a) < 6 and abs(key[1] - b) < 6 for a, b in seen):
             continue
         seen.append(key)
-        v = _verify_pill(img, search)
+        v = _verify_pill(img, search, whole)
         if v is None:
             continue
         rect, fit, glyphs = v
@@ -309,7 +360,7 @@ def _find_pill(img, search):
     blob = ndi.binary_fill_holes(lab == (int(np.argmax(sizes)) + 1))
     hh = np.nonzero(blob.any(1))[0]
     k = max(2, int((hh.max() - hh.min() + 1) // 6))
-    blob = ndi.binary_opening(blob, structure=np.hypot(*np.mgrid[-k:k + 1, -k:k + 1]) <= k)   # drop touching streaks
+    blob = _open_disc(blob, k)                 # drop touching streaks
     ys, xs = np.nonzero(blob)
     if not len(ys):
         raise ValueError("no pill in %s" % (search,))
@@ -524,8 +575,8 @@ def review_sheet(before, after, hole, rep, path):
 def run(src, dst, review=None, pill=None, line=None, mode="auto"):
     """Command-line entry: find (or take) the boxes, remove, write dst (PNG) and a review sheet; return a report."""
     from . import imgops as io
-    pix, _ = io.load_image(src)
-    img = pix[..., :3].astype(np.float32)
+    pix, _ = io.load_u8(src)
+    img = pix[..., :3].astype(np.float32) / 255.0
     info, exact = None, False
     if pill is None and line is None:
         found = detect(img)
@@ -535,7 +586,10 @@ def run(src, dst, review=None, pill=None, line=None, mode="auto"):
         pill, line, info = found
         exact = True
     out, hole, rep = remove(img, pill, line, mode, line_exact=exact)
-    Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8)).save(dst)
+    clean = (np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8)
+    if pix.shape[-1] == 4:                 # the repair is to the colour; transparency stays as it was
+        clean = np.dstack([clean, pix[..., 3]])
+    Image.fromarray(clean).save(dst)
     if review:
         review_sheet(img, out, hole, rep, review)
     unchanged = int((np.abs(out - img).max(-1)[~hole] > 0).sum())

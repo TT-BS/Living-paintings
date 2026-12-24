@@ -1768,11 +1768,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     4 nothing to correct or no boundary found with confidence (nothing written). max_side caps the output's longer
     side (0: no cap); the output is never upsampled beyond the work's own detail in the photo."""
     t0 = time.time()
-    pix, _ = io.load_image(photo)
-    alpha = pix[..., 3] if pix.shape[-1] == 4 else None
-    translucent = alpha is not None and bool((alpha < 0.999).any())
-    rgb = _u8(pix[..., :3])            # the decoded 8-bit levels again: a quarter of the memory of floats
-    del pix, alpha
+    pix, _ = io.load_u8(photo)         # 8-bit levels: a quarter of the memory of floats
+    translucent = pix.shape[-1] == 4 and bool((pix[..., 3] < 255).any())
+    rgb = pix[..., :3].copy()
+    del pix
     H, W = rgb.shape[:2]
     cam = camera(photo, (W, H))
     rep = {"changed": False, "written": None, "review": None, "size_in": [W, H], "size_out": None,

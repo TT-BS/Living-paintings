@@ -318,8 +318,8 @@ def swift_helper(stem):
     return exe, None
 
 
-def load_image(path, max_side=None):
-    """Return normalized RGB/RGBA float32 pixels and scale; never flatten alpha.
+def load_u8(path, max_side=None):
+    """Return normalized RGB/RGBA 8-bit pixels and scale; never flatten alpha.
 
     path may also be an image normalized_image already returned, so a caller that
     needs the full size too decodes a HEIC or RAW (an ImageIO run) only once.
@@ -330,7 +330,13 @@ def load_image(path, max_side=None):
         scale = max_side / float(max(im.size))
         size = (max(1, int(round(im.size[0] * scale))), max(1, int(round(im.size[1] * scale))))
         im = im.resize(size, Image.LANCZOS)
-    return np.asarray(im, dtype=np.float32) / 255.0, scale
+    return np.asarray(im), scale
+
+
+def load_image(path, max_side=None):
+    """load_u8 as float32 in 0..1, four times the memory: for work that computes on the pixels."""
+    pixels, scale = load_u8(path, max_side)
+    return pixels.astype(np.float32) / 255.0, scale
 
 
 def load_rgb(path, max_side=None):
