@@ -445,8 +445,13 @@ def _hough(edges, ang, mag, t, n=60):
                            minlength=nth * nr)
     # a line's votes straddle neighbouring bins: sum them (votes ~ its length in px), then keep local maxima; a
     # frame's mouldings lie 3-5 px apart, so the window is small
-    acc = ndi.uniform_filter(acc.reshape(nth, nr), 3, mode=("wrap", "constant")) * 9.0
-    mx = ndi.maximum_filter(acc, size=(7, 7), mode=("wrap", "constant"))
+    acc = acc.reshape(nth, nr)
+    # past 180 degrees the same lines come round again with their offset negated: without that flip an upright line,
+    # the most usual side of all, would lose part of its votes to the seam
+    acc = np.concatenate([acc[-4:, ::-1], acc, acc[:4, ::-1]])
+    acc = ndi.uniform_filter(acc, 3, mode="constant") * 9.0
+    mx = ndi.maximum_filter(acc, size=(7, 7), mode="constant")[4:-4]
+    acc = acc[4:-4]
     pk = np.argwhere((acc == mx) & (acc >= 0.1 * min(w, h)))
     vals = acc[pk[:, 0], pk[:, 1]]
     lines = []
@@ -462,7 +467,34 @@ def _hough(edges, ang, mag, t, n=60):
             lines.append((th, rho, float(vals[i])))
         if len(lines) >= n:
             break
-    return lines
+    lines = [_settle(l, X, Y, th0, wt) for l in lines]
+    # the photo's own border (a filter's rim, a blurred frame of px) is no edge of anything in it
+    return [l for l in lines if not (abs(math.sin(l[0])) < 0.01 and abs(l[1]) > w / 2.0 - 4 or
+                                     abs(math.cos(l[0])) < 0.01 and abs(l[1]) > h / 2.0 - 4)]
+
+
+def _settle(line, X, Y, th0, wt):
+    """The line fitted to the edge pixels beside it: half a degree, the step of the search, is several px at the ends
+    of a long side. Kept only while it stays the same line."""
+    th, rho, votes = line
+    for reach in (2.5, 1.5):
+        c, s = math.cos(th), math.sin(th)
+        near = (np.abs(X * c + Y * s - rho) < reach) & (np.abs(np.sin(th0 - th)) < 0.1)
+        if near.sum() < 20:
+            return line
+        w, x, y = wt[near], X[near], Y[near]
+        mx, my = float(np.average(x, weights=w)), float(np.average(y, weights=w))
+        dx, dy = x - mx, y - my
+        a = 0.5 * math.atan2(2 * float((w * dx * dy).sum()), float((w * dx * dx).sum() - (w * dy * dy).sum()))
+        new = a + math.pi / 2                                   # the normal of the main direction
+        new += math.pi * round((th - new) / math.pi)
+        r = mx * math.cos(new) + my * math.sin(new)
+        if abs(new - th) > math.radians(1.0) or abs(mx * c + my * s - rho) > 2.0:
+            return line
+        th, rho = new, r
+    return th, rho, votes
+
+
 
 
 def _supports(lines, edges, ang, shape):
@@ -1616,7 +1648,10 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         sup = c["ref"]["support"]
         res = [s["resid"] for s in c["ref"]["sides"] if s["resid"] is not None]
         straight = 1.0 if not res else float(np.clip(1.2 - max(res) / (0.0015 * diag + 0.5), 0, 1))
-        conf = float(np.clip((sup - 0.3) / 0.5, 0, 1)) * straight
+        # the weakest side decides, eased a little by strong others: a pale sky against a pale wall hides part of one
+        # side of a work whose other three are plain to see
+        held = sup if sup < 0.45 else 0.7 * sup + 0.3 * float(np.mean([s["support"] for s in c["ref"]["sides"]]))
+        conf = float(np.clip((held - 0.3) / 0.5, 0, 1)) * straight
         if c.get("vision"):
             conf = max(conf, 0.5 * conf + 0.5 * c["vision"] * min(1.0, sup / 0.5))
             sups = sorted(s["support"] for s in c["ref"]["sides"])
@@ -1647,7 +1682,7 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         top = max(c["conf"] for c in good)
         pool = [c for c in good if c["conf"] >= 0.75 * top]
         if any(c["reach"] >= 0.6 for c in pool):
-            pool = [c for c in pool if c["reach"] >= 0.3]
+            pool = [c for c in pool if c["reach"] >= 0.6]
         best = max(pool, key=lambda c: c["area"])
         cands = [best] + [c for c in cands if c is not best]
     return cands, note
@@ -1776,7 +1811,7 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
             warn("the light was very %s: one colour channel was boosted x%.1f, so its noise may show. Daylight "
                  "from a window gives a cleaner photo" % ("warm" if along > 0 else "cool", gains.max()))
     expo = None
-    if kind == "margin" and (not strict or field is not None):
+    if kind == "margin" and light != "off" and (not strict or field is not None):
         lvl = Y[inl] * (field[1] / fe[inl] if field is not None else 1.0)
         level = float(np.median(lvl)) * (float((ref * gains) @ LUM64) / float(ref @ LUM64) if gains is not None
                                          else 1.0)
@@ -1877,6 +1912,13 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     # ---- 3. evidence for light and colour
     small_lin = _lin_f(small).astype(np.float32)
     evid, kind = _evidence(bands, small_lin, maps[0], outer * sc, sc, whole)
+    unsure = None
+    if whole and found is None and cam["camera_photo"]:
+        # a likely work inside the photo, not found surely enough to crop: then the even border is the wall, not the
+        # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
+        unsure = next((c for c in cands if c["conf"] >= 0.15 and c["area"] <= 0.9), None)
+        if unsure:
+            evid, kind = None, "none"
 
     # ---- 4. lens
     k1 = 0.0
@@ -2004,7 +2046,12 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                            "--corners to crop it anyway")
         if whole and found is None:
             hint = ""
-            for c in (cands[:3] if cam["camera_photo"] else []):     # a flat picture's painted lines are no hint
+            if unsure:
+                hint = (" A likely boundary was found, but not surely enough to crop to: if alternatives[0] fits the "
+                        "work, pass its corners.")
+                warn("the work's boundary was found only faintly, so nothing was corrected; check the first of the "
+                     "alternatives and pass it as --corners if it fits")
+            for c in (cands[:3] if cam["camera_photo"] and not unsure else []):     # a flat picture's painted lines are no hint
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
                 out_ = (q_[:, 0] < 2) | (q_[:, 0] > W - 2) | (q_[:, 1] < 2) | (q_[:, 1] > H - 2)

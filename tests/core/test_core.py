@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
@@ -15,7 +16,7 @@ from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
 from lp import imgops as io  # noqa: E402
-from lp import bundle, inpaint, layers, watermark  # noqa: E402
+from lp import bundle, inpaint, layers, photo, scenecheck, watermark  # noqa: E402
 
 
 def _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs):
@@ -188,6 +189,51 @@ class Bundle(unittest.TestCase):
         self.assertNotIn("</script><b>", page)
         self.assertNotIn("<i>T</i>", page)
         self.assertIn('alt="a &quot;b&quot;"', page)
+
+
+class Photo(unittest.TestCase):
+    def test_spline_in_bands_equals_the_whole(self):
+        plane = np.random.default_rng(5).random((130, 210)).astype(np.float32)
+        want = ndi.spline_filter(plane, order=3, output=np.float32, mode="mirror")
+        with ThreadPoolExecutor(3) as pool:
+            np.testing.assert_array_equal(photo._spline(plane.copy(), pool, chunk=50), want)
+
+    def test_reading_in_rows_equals_the_whole(self):
+        for shape in ((600, 7, 3), (300, 5, 4), (1, 1, 3)):
+            pic = np.random.default_rng(6).integers(0, 256, shape).astype(np.uint8)
+            np.testing.assert_array_equal(io._pixels(Image.fromarray(pic)), pic)
+
+    def test_a_sheet_is_found_whichever_way_it_leans(self):
+        # upright sides on either side of plumb: their direction wraps from 180 degrees to 0
+        for lean in (-9, -4, 0, 4, 9):
+            quad = np.array([[160 + lean, 90], [640 + lean, 100], [640 - lean, 520], [160 - lean, 510]], float)
+            pic = np.full((600, 800, 3), 0.35, np.float32)
+            pic[io.poly_mask((600, 800), quad)] = 0.85
+            pic = ndi.gaussian_filter(pic, (0.8, 0.8, 0))
+            mag, ang, edges, t = photo._edge_maps(pic)
+            found = photo._edge_quads(pic, mag, ang, edges, t)
+            self.assertTrue(found, "nothing found at lean %d" % lean)
+            self.assertLess(np.abs(found[0]["quad"] - quad).max(), 2.0)
+
+
+class SceneCheck(unittest.TestCase):
+    def _check(self, scene, hooks=""):
+        return scenecheck.check(scene, bundle.runtime_js(), hooks)
+
+    def test_the_example_is_clean(self):
+        with open(os.path.join(bundle.SKILL, "examples", "night-house", "scene.json"), encoding="utf-8") as f:
+            self.assertEqual(self._check(json.load(f)), [])
+
+    def test_what_the_player_would_ignore_is_named(self):
+        scene = {"channels": {"tilt": {"type": "wander"}, "x": {"type": "wonder"}},
+                 "layers": [{"id": "a", "opacty": 1, "fade": "tlt", "rigid": {"type": "bobb"},
+                             "motion": [{"type": "sway", "preset": "tre", "frequency": 1}]}]}
+        said = "\n".join(self._check(scene))
+        for word in ("wonder", "opacty", '"tlt"', "bobb", '"tre"', "frequency"):
+            self.assertIn(word, said)
+        self.assertEqual(len(self._check(scene)), 6)
+        # a hook may define the channel and read the key itself
+        self.assertEqual(len(self._check(scene, "world.ch.add('tlt', {}); layer.def.opacty")), 4)
 
 
 if __name__ == "__main__":

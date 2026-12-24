@@ -56,7 +56,7 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
    ```
    bin/living-picture bundle <job>/scene.json --out <job>/out
    ```
-   加 `--format lossless` 时每层在 PNG 和无损 WebP 里取小的一个，像素不变，网页更轻。得到 `out/index.html`（双击就能打开的单文件）和 `out/site/`（放进网站的文件）。
+   先看它报的 `scene_warnings`：写错的类型、通道或字段播放器会直接忽略，要先改对。加 `--format lossless` 时每层在 PNG 和无损 WebP 里取小的一个，像素不变，网页更轻。得到 `out/index.html`（双击就能打开的单文件）和 `out/site/`（放进网站的文件）。
 
 5. **看、判断、修。**
    ```

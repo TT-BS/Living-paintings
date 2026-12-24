@@ -2,6 +2,8 @@
 
 `scene.json` describes how the cut layers are stacked in depth and how each is built to move. `bundle` joins it with the cut layers (it fills in each layer's image and rectangle from `work/layers.json`, matched by `id`). All coordinates are pixels of `work/picture.png`. Angles are degrees. Times are seconds. Any range `[a, b]` means "a new random value in this range each time".
 
+`bundle` warns (in its log and as `scene_warnings` in its JSON) about names the player would silently ignore: an unknown `type` or `preset`, a channel nobody defined, a key it never reads. Fix them before looking at frames.
+
 Everything here is a starting vocabulary, not a required catalogue of object actions. Choose the leading dynamic from the picture: a supported action or a distributed change in light, air or water. Example numbers explain available parameters; they are not cross-picture aesthetic defaults. Where the vocabulary runs out, use `hooks` (section 11).
 
 ## Contents
