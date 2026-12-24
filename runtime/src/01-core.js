@@ -195,6 +195,8 @@ LP.FS = [
   '    col = mix(ca, cb, abs(a - 0.5) * 2.0);',
   '  } else col = samp(p);',
   '  if (u_nblink>0) col=blinkPaint(p,col);',
+  // nothing painted here: every light below scales with coverage, so skip them (a glaze's "nothing" is white)
+  '  if (col.a == 0.0) { gl_FragColor = vec4(u_blend > 0.5 ? 1.0 : 0.0); return; }',
   '  vec3 rgb = col.rgb + shine * col.a;',
   // relight: paint keeps the light of where it was painted; moved, it takes the light where it is now.
   // Rest position of this texel vs where it is now; at rest the two samples are the same, so the factor is exactly 1.

@@ -86,6 +86,7 @@ LP.fixedContract = function (scene) {
 };
 LP.MAX_WARPS = 6;
 LP.activeWarps = function (warps, channels, id) {
+  if (!warps.length) return warps;
   var active = warps.filter(function (w) {
     if (w.type === 'blink') return LP.clamp(channels.get(w.closed == null ? 'blink' : w.closed), 0, 1) > 0;
     return Math.abs(channels.get(w.angle) * LP.D2R) >= 1e-5 || Math.abs(channels.get(w.x)) >= 1e-3 ||
@@ -241,6 +242,7 @@ LP.Layer.prototype.build = function () {
   for (var ob = 0; ob < olds.length; ob++) if (olds[ob]) gl.deleteBuffer(olds[ob]);
   this.motion = []; this.rigid = null; this.swim = null; this.sprites = null; this.isSprites = false; this.dynamic = false;
   this.flowPhase = 0;
+  this.nearest = {}; this.nearestCount = 0;
   this.xf = [1, 0, 0, 0, 1, 0, 0, 0, 1]; this.fullXf = null; this.bFade = null;
   if (def.fixed && ((this.img.naturalWidth || this.img.width) !== r[2] || (this.img.naturalHeight || this.img.height) !== r[3] || Math.max(r[2], r[3]) > G.maxTex))
     throw new Error('living-picture: fixed source must retain its verified native size within GPU texture capacity');
@@ -872,13 +874,21 @@ LP.Layer.prototype.update = function (t) {
     if (wk < 1) { var p = this.pos, r0 = this.rest; for (var j = 0; j < p.length; j++) p[j] = r0[j] + (p[j] - r0[j]) * wk; }
   } else return;
   gl.bindBuffer(gl.ARRAY_BUFFER, this.bPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.pos);
-  if (this.isSprites) { gl.bindBuffer(gl.ARRAY_BUFFER, this.bFade); gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.fade); }
+  if (this.isSprites && !this.sd.region) {      // clipped sprites send theirs once clipSprites has cut it
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.bFade); gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.fade); }
 };
 /* where a rest-space point of this layer currently is (so children can ride on it) */
 LP.Layer.prototype.carry = function (x, y) {
-  var best = 0, bd = 1e18, n = this.n, rest = this.rest;
+  var bd = 1e18, n = this.n, rest = this.rest;
   if ((this.dynamic || this.motion.length) && !this.isSprites) {
-    for (var i = 0; i < n; i++) { var d = (rest[i * 2] - x) * (rest[i * 2] - x) + (rest[i * 2 + 1] - y) * (rest[i * 2 + 1] - y); if (d < bd) { bd = d; best = i; } }
+    // the nearest vertex at rest never changes, and the same few points are asked for every frame
+    var key = x + ',' + y, best = this.nearest[key];
+    if (best === undefined) {
+      best = 0;
+      if (++this.nearestCount > 64) { this.nearest = {}; this.nearestCount = 1; }      // a travelling light asks for new points
+      for (var i = 0; i < n; i++) { var d = (rest[i * 2] - x) * (rest[i * 2] - x) + (rest[i * 2 + 1] - y) * (rest[i * 2 + 1] - y); if (d < bd) { bd = d; best = i; } }
+      this.nearest[key] = best;
+    }
     x += this.pos[best * 2] - rest[best * 2]; y += this.pos[best * 2 + 1] - rest[best * 2 + 1];
   }
   var m = this.fullXf || this.xf;

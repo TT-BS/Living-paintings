@@ -216,6 +216,9 @@ LP.mount = function (target, scene, opts) {
     gl.uniform1f(U.u_hold, cam.edge === 'mirror' ? 0 : cam.hold * Math.min(W, H));
     gl.uniform1f(U.u_time, t);
     gl.uniform1i(U.u_tex, 0); gl.uniform1i(U.u_flowTex, 1); gl.uniform1i(U.u_blinkTex, 2); gl.uniform1i(U.u_blinkMask,3); gl.uniform1i(U.u_blinkPaint,4);
+    // the blink units need some complete texture even when nothing blinks; a blinking layer binds its own over it
+    if (world.layers.length) for (k = 2; k < 5; k++) { gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, world.layers[0].tex); }
+    gl.activeTexture(gl.TEXTURE0);
     if (G.flowTex) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, G.flowTex); gl.activeTexture(gl.TEXTURE0); }
     gl.uniform1i(U.u_lightTex, 5);
     if (G.lightTex) { gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, G.lightTex); gl.activeTexture(gl.TEXTURE0); }
@@ -251,7 +254,7 @@ LP.mount = function (target, scene, opts) {
     if (Lg.glows.length > 4) throw new Error("living-picture: more than four simultaneous glow definitions");
     var ng = 0;
     for (i = 0; i < Lg.glows.length; i++) {
-      var gd = Lg.glows[i], gp = gd.at, own = gd.on ? world.byId[gd.on] : null, dep = gd.depth == null ? (own ? own.depthAt(gp[0], gp[1]) : cam.focus) : gd.depth;
+      var gd = Lg.glows[i], gp = gd.at || (gd.sweep && gd.sweep.from), own = gd.on ? world.byId[gd.on] : null, dep = gd.depth == null ? (own ? own.depthAt(gp[0], gp[1]) : cam.focus) : gd.depth;
       var gx = gp[0], gy = gp[1], passK = 1, ps = Lg.pass[i];
       if (ps) {                               // travelling from one side to the other, swelling and fading as it goes
         if (ps.u < 0) passK = 0;
@@ -271,12 +274,12 @@ LP.mount = function (target, scene, opts) {
       var rp = world.ripples[i];
       RIP[nr * 4] = rp.x; RIP[nr * 4 + 1] = rp.y; RIP[nr * 4 + 2] = t - rp.t0; RIP[nr * 4 + 3] = rp.s; nr++;
     }
-    var draws = world.layers.filter(function (L) { return !L.def.fixed; }).concat(world.layers.filter(function (L) { return L.def.fixed; }));
-    for (i = 0; i < draws.length; i++) {
-      var L = draws[i], d = L.def, m = d.fixed ? I3 : L.fullXf;
-      if (L.isSprites) L.clipSprites();
+    for (var turn = 0, count = world.layers.length; turn < 2 * count; turn++) {      // the moving layers, then the fixed ones over them
+      var L = world.layers[turn % count], d = L.def, m = d.fixed ? I3 : L.fullXf;
+      if (!d.fixed !== turn < count) continue;
       var op = d.fixed ? 1 : L.opacity * (d.fade != null ? LP.clamp(ch.get(d.fade, 1), 0, 1) : 1);
       if (op <= 0.002) continue;
+      if (L.isSprites) L.clipSprites();
       gl.uniform2f(U.u_cam, d.fixed ? 0 : -cam.x * shift, d.fixed ? 0 : -cam.y * shift);
       gl.uniform3f(U.u_view, d.fixed ? 0 : W * (1 - 1 / z) / 2, d.fixed ? 0 : H * (1 - 1 / z) / 2, d.fixed ? 1 : z);
       gl.uniformMatrix3fv(U.u_xf, false, m);
@@ -314,7 +317,7 @@ LP.mount = function (target, scene, opts) {
         gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,L.blinkTex);
         gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,L.blinkMask);
         gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,L.blinkPaint);
-      } else { gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,L.tex);gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,L.tex);gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,L.tex); }
+      }
       var fl = d.fixed ? null : d.flow;
       if (fl) {
         var fd = fl.dir || [1, 0], fn = Math.hypot(fd[0], fd[1]) || 1, bx = fl.box;
@@ -339,7 +342,7 @@ LP.mount = function (target, scene, opts) {
       gl.uniform3f(U.u_lift, Lg.lift[0] * fr, Lg.lift[1] * fr, Lg.lift[2] * fr);
       gl.uniform1f(U.u_glowRecv, li.glow == null ? 1 : li.glow);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, L.tex);
-      gl.bindBuffer(gl.ARRAY_BUFFER, L.bPos); if (d.fixed) gl.bufferSubData(gl.ARRAY_BUFFER, 0, L.rest); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, L.bPos); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, L.bUv); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
       gl.bindBuffer(gl.ARRAY_BUFFER, L.bDepth); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0);
       if (L.isSprites) { gl.bindBuffer(gl.ARRAY_BUFFER, L.bFade); gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0); }
