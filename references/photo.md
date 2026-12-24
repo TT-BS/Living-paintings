@@ -7,8 +7,8 @@ Every automatic result is a starting point. Look at the review sheet before you 
 ## Running it
 
 ```
-python3 scripts/picture.py rectify <photo> --out <job>/rectified.png
-python3 scripts/picture.py prepare <job>/rectified.png --out <job>/work      # on exit 0; on exit 4 prepare the photo itself
+bin/living-picture rectify <photo> --out <job>/rectified.png
+bin/living-picture prepare <job>/rectified.png --out <job>/work      # on exit 0; on exit 4 prepare the photo itself
 ```
 
 | Option | Use |

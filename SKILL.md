@@ -10,7 +10,7 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
 
 你负责看和判断；工具只做眼睛和判断做不到的事：沿你指的轮廓切出图层，用原画自己的颜料补上它挡住的地方，播放结果，再把帧交给你看。下面的规则是底线，不是天花板：看得出更好的做法（包括自己写代码）就去做，同样用画面检验。不要把一串参数或细小问题交给使用者，他们只需要说感觉。
 
-本文件所在的文件夹就是这个技能的根目录；下面的命令都相对它来写。参考文档里有的是英文、有的是中文，内容同样有效。
+本文件所在的文件夹就是这个技能的根目录；下面的命令都相对它来写；没有类 Unix shell 时，`bin/living-picture X` 换成 `python3 scripts/picture.py X`，`capture` 换成 `node scripts/capture.mjs`。参考文档里有的是英文、有的是中文，内容同样有效。
 
 ## 规则
 
@@ -38,45 +38,34 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
    ```
    bin/living-picture new <原图> --job <job>
    ```
-   它建工作目录、写 notes.md 骨架（原图路径与 sha256），自动去平台水印，把随手拍的作品照片拉正（都见下），再 prepare 和 look。分步时：
+   它建工作目录、写 notes.md 骨架（原图路径与 sha256）。三个尺寸上限各管一步：长边 2560 px 以内才自动找水印，拉正结果最长 4096 px，工作图默认最长 1600 px（`--max` 可调）。它自动去平台水印，把随手拍的作品照片拉正（都见下），再 prepare 和 look。分步时：
    ```
-   python3 scripts/picture.py prepare <原图> --out <job>/work
-   python3 scripts/picture.py look <job>/work/picture.png --out <job>/look.jpg
+   bin/living-picture prepare <原图> --out <job>/work
+   bin/living-picture look <job>/work/picture.png --out <job>/look.jpg
    ```
-   平台水印（小红书等，右下角的药丸标志和其下右对齐的 ID 文字）：`new` 会自动处理，`--keep-watermark` 关掉；分步时先 `python3 scripts/picture.py dewatermark <原图> --out <job>/clean.png`，再用 clean.png 去 prepare。两者都在才动手，画家签名不会被当成水印；在平坦的底上反推还原框下的画，在纹理密的底上用周围颜料重画，并补回颗粒。看它写出的对比图（原图｜修复后｜改动处），在显示尺寸和 4 倍下核对。找不到时给 `--pill x0 y0 x1 y1 --line x0 y0 x1 y1` 粗框。原件不改。
-   随手拍的作品照片（不需要专业扫描）：`new` 在去水印之后运行 `picture.py rectify`。它找出作品的边界（Mac 上先用 Vision，再按照片自身的边细化），裁掉墙、桌面、手和画框，校正透视和镜头弯曲。只有画里有纸边、卡纸，或画外有接近中性的墙面可作参照时，才把不均匀的光和偏色校正掉；没有参照就原样保留并写明。画自己的冷暖和明暗渐变不动，不锐化、不加饱和。已经是平整扫描或截图的图原样通过。校正后先看 `rectified-review.jpg`（照片和找到的边界｜校正结果｜光和色改了哪里、改了多少），在显示尺寸下核对四角、边是否直、颜色是否还像这幅画。边界错了，或作品被照片边缘裁掉、没找到边界时，从 look.jpg 读出四角，按 `new` 打印的命令用 `rectify --corners "x,y;x,y;x,y;x,y"` 重做，再 `new … --reprepare`；校正反而更糟时用 `--reprepare --as-is`。它报的警告（反光、模糊、角度太斜、作品被裁掉、像素太少）多半意味着重拍更好，照实转告使用者，不要靠后续步骤掩盖。它目前最常见的错法，看对比图时逐条排除：
-   - 把画里的窗、门或画中画框当成边界，裁掉大半幅画（文件带相机信息时尤甚，比如在相册里裁过的照片）；
-   - 两幅并排的画被当成一幅；
-   - 画框被留下，浅色木框、白框被当成纸边并拿来校白，整幅画偏蓝；
-   - 米色、浅蓝的卡纸或米色、桃色的墙被当成中性色，画被反向偏色；
-   - 灰卡纸被映射成纸白，整幅提亮到 1.6 倍；
-   - 没有纸边的浅色画，自己的明暗渐变被当成光照抹平；
-   - 硬影子没去掉，反而在中间造出一块亮斑；
-   - 没找到边界（`quad.corners` 为空）却仍按墙面给整张照片校了色；
-   - 砖墙、网格切割垫上，背景线被当成边。
-
-   JSON 里 `gains` 或 `exposure` 明显偏离 1，而参照是卡纸、画框或墙时尤其要怀疑。每种的识别办法和对策见 `references/photo.md` 的 Known failure modes。
-   在 Mac 上，`python3 scripts/picture.py vision <job>/work/picture.png --out <job>/work/vision` 用系统自带的 Vision 给出起点：主体与人物遮罩（可直接作 mask 选区）、脸与眼（现成的头部转动和眨眼条目）、肢体转轴、视觉焦点、文字与签名（固定层候选）。先看它的 `review.jpg`，每一条都核对后再用；见 `references/macos-vision.md`。
+   平台水印（小红书等，右下角的药丸标志和其下右对齐的 ID 文字）：`new` 会自动处理，`--keep-watermark` 关掉；分步时先 `bin/living-picture dewatermark <原图> --out <job>/clean.png`，写出了 clean.png（退出码 0）就用它去 prepare；退出码 4 表示没找到水印、什么也没写，继续用原图。两者都在才动手，画家签名不会被当成水印；在平坦的底上反推还原框下的画，在纹理密的底上用周围颜料重画，并补回颗粒。看它写出的对比图（原图｜修复后｜改动处），在显示尺寸和 4 倍下核对。找不到时给 `--pill x0 y0 x1 y1 --line x0 y0 x1 y1` 粗框。原件不改。
+   随手拍的作品照片（不需要专业扫描）：`new` 在去水印之后运行 `picture.py rectify`。它找出作品的边界（Mac 上先用 Vision，再按照片自身的边细化），裁掉墙、桌面、手和画框，校正透视和镜头弯曲。只有画里有纸边、卡纸，或画外有接近中性的墙面可作参照时，才把不均匀的光和偏色校正掉；没有参照就原样保留并写明。画自己的冷暖和明暗渐变不动，不锐化、不加饱和。已经是平整扫描或截图的图原样通过。校正后先看 `rectified-review.jpg`（照片和找到的边界｜校正结果｜光和色改了哪里、改了多少），在显示尺寸下核对四角、边是否直、颜色是否还像这幅画。边界错了，或作品被照片边缘裁掉、没找到边界时，从 look.jpg 读出四角，按 `new` 打印的命令用 `rectify --corners "x,y;x,y;x,y;x,y"` 重做，再 `new … --reprepare`；校正反而更糟时用 `--reprepare --as-is`。它报的警告（反光、模糊、角度太斜、作品被裁掉、像素太少）多半意味着重拍更好，照实转告使用者，不要靠后续步骤掩盖。它目前常见的错法，看对比图时逐条排除：画里的窗、门或画中画框被当成边界；两幅并排的画被当成一幅；画框被留下，或浅色画框、有色卡纸、有色墙面被当成中性色拿来校色；灰卡纸把整幅提亮；浅色画自己的明暗渐变被抹平；硬影子变成亮斑；没找到边界（`quad.corners` 为空）却仍给整张照片校了色；砖墙或网格背景的线被当成边。JSON 里 `gains` 或 `exposure` 明显偏离 1，而参照是卡纸、画框或墙时尤其要怀疑。每种的识别办法和对策见 `references/photo.md` 的 Known failure modes。
+   在 Mac 上，`bin/living-picture vision <job>/work/picture.png --out <job>/work/vision` 用系统自带的 Vision 给出起点：主体与人物遮罩（可直接作 mask 选区）、脸与眼（现成的头部转动和眨眼条目）、肢体转轴、视觉焦点、文字与签名（固定层候选）。先看它的 `review.jpg`，每一条都核对后再用；见 `references/macos-vision.md`。
    `prepare` 把原图重新编码成 `work/picture.png`（去掉元数据、规范方向和色彩、保留透明度；iPhone 的 HEIC 和广色域照片也能直接读）；之后所有坐标都指这张图的像素。`look` 在全图或局部（`--box x0 y0 x1 y1`）上画带刻度的网格，定轮廓前先放大核对。量边界、眼睛和颜色用 `measure`（逐行区段、色块中心与现成的眨眼 mask、带余量的外轮廓）和 `palette`（点取色、区域主色），再用 `look --poly/--points` 画回去核对，不凭目测。
 
 2. **读画、写动态脚本。** 按规则第 1、2 条，读 `references/reading.md`（读画的问题清单和关系描述库）。脚本写原因、主次、每个原因的传递链、静的时候还剩什么，以及访客的指针或触摸算“有人经过”。没有指针时（手机上）画也要活。只有当答案会改变脚本、又不能从画和它要放进的页面推断时，才问使用者一个关于整体感觉的问题；否则写下你的假设，继续。
 
-3. **定层、切层。** 写 `<job>/plan.json`，运行 `python3 scripts/picture.py cut <job>/plan.json`。图层从前到后依次剥：剥下一层，用原画颜料补上它挡住的地方，再从这个结果剥下一层。看 `work/review/` 里的总览和逐层审查图，改到每一刀只切到那个东西、每处补底都像同一幅画为止，通常要两三轮。格式、选区方法和补底见 `references/cutting.md`，补底的约束见 `references/reveal-contract.md`。背景面在计划顶层用 `surfaces` 画一次，各层用 `"method": "surfaces"` 补底：`rim` 决定软边下保留原像素还是一起补，`as` 让开口周围续画内部；明暗利落的对象用 `level` 选区加 `contour`，水彩湿边用 `halo`，外部生成的选区用 `mask`，要离开原底的笔触用 `pigment`。看 `review/surfaces.jpg` 与 `review/rest-residual.png`，逐层用 `picture.py inspect`（释放元素加 `--pieces`）。
+3. **定层、切层。** 写 `<job>/plan.json`，运行 `bin/living-picture cut <job>/plan.json`。图层从前到后依次剥：剥下一层，用原画颜料补上它挡住的地方，再从这个结果剥下一层。看 `work/review/` 里的总览和逐层审查图，改到每一刀只切到那个东西、每处补底都像同一幅画为止，通常要两三轮。格式、选区方法和补底见 `references/cutting.md`，补底的约束见 `references/reveal-contract.md`。背景面在计划顶层用 `surfaces` 画一次，各层用 `"method": "surfaces"` 补底：`rim` 决定软边下保留原像素还是一起补，`as` 让开口周围续画内部；明暗利落的对象用 `level` 选区加 `contour`，水彩湿边用 `halo`，外部生成的选区用 `mask`，要离开原底的笔触用 `pigment`。看 `review/surfaces.jpg` 与 `review/rest-residual.png`，逐层用 `picture.py inspect`（释放元素加 `--pieces`）。
 
 4. **建运动。** 写 `<job>/scene.json`：同样的图层，从后到前，各自的深度和动法。全画只有一个风、一个光、一个镜头，各层按自己的位置和材料响应；生命体的眨眼、偏头、耳朵在自身层内用通道驱动的形变完成；散落元素用 `tumble`、`windSpin` 控制翻转与自转；穿过明暗的东西给场景一张 `lightMap`（物体所在处的光，由画面读出）并对该层开 `relight`。词汇不够时用 `hooks` 写自己的代码。完整词汇见 `references/motion.md`；安静段的接口见 `references/runtime-rest-contract.md`。然后打包：
    ```
-   python3 scripts/picture.py bundle <job>/scene.json --out <job>/out
+   bin/living-picture bundle <job>/scene.json --out <job>/out
    ```
-   得到 `out/index.html`（双击就能打开的单文件）和 `out/site/`（放进网站的文件）。
+   加 `--format lossless` 时每层在 PNG 和无损 WebP 里取小的一个，像素不变，网页更轻。得到 `out/index.html`（双击就能打开的单文件）和 `out/site/`（放进网站的文件）。
 
 5. **看、判断、修。**
    ```
-   node scripts/capture.mjs <job>/out/index.html --out <job>/check --every 0.5 --duration 12
-   python3 scripts/picture.py sheet <job>/check/f_t*.jpg --out <job>/check/sheet.jpg --motion
-   node scripts/capture.mjs <job>/out/index.html --out <job>/check-view --pointer corners:1-9 --every 0.5 --duration 10
-   node scripts/capture.mjs <job>/out/index.html --out <job>/video --video 20
+   bin/living-picture capture <job>/out/index.html --out <job>/check --every 0.5 --duration 12
+   bin/living-picture sheet <job>/check/f_t*.jpg --out <job>/check/sheet.jpg --motion
+   bin/living-picture capture <job>/out/index.html --out <job>/check-view --pointer corners:1-9 --every 0.5 --duration 10
+   bin/living-picture capture <job>/out/index.html --out <job>/video --video 20
    ```
-   播放是确定的，同一秒总是同一帧。要近看的时刻先用 `capture.mjs … --every 0.1 --channels blink,tilt --track "layer:x,y"` 找出（通道峰值、位移最大处），再在那些时刻取高清帧。看事件全程的帧条、视角四个极端、每条会动的边和每张脸的放大（`sheet --box … --zoom …`）、一分钟左右的节奏图（`sheet --rhythm`），再看连续视频。`--reduced-motion --probe 3` 确认减少动态时不动。要看什么、每种失败长什么样，见 `references/checking.md`；交付前按它第 4 节（独立审查反复抓到的失误）逐条自查，最常见的是：移动层的外缘留在底板成旧轮廓、细尾和虚笔漏选、直线切口穿过运动物体、点击和划过把层推出补底范围、说明里的数字来自上一版。修的时候修原因：坏边是切层或补底的问题，不是幅度的问题。宁可关掉一个动作，也不要交一个错的。
+   播放是确定的，同一秒总是同一帧。要近看的时刻先用 `capture … --every 0.1 --channels blink,tilt --track "layer:x,y"` 找出（通道峰值、位移最大处），再在那些时刻取高清帧。看事件全程的帧条、视角四个极端、每条会动的边和每张脸的放大（`sheet --box … --zoom …`）、一分钟左右的节奏图（`sheet --rhythm`），再看连续视频。`--reduced-motion --probe 3` 确认减少动态时不动。要看什么、每种失败长什么样，见 `references/checking.md`；交付前按它第 4 节（独立审查反复抓到的失误）逐条自查，最常见的是：移动层的外缘留在底板成旧轮廓、细尾和虚笔漏选、直线切口穿过运动物体、点击和划过把层推出补底范围、说明里的数字来自上一版。修的时候修原因：坏边是切层或补底的问题，不是幅度的问题。宁可关掉一个动作，也不要交一个错的。
 
 6. **交付。** 把 `out/site/` 放进项目，按 `references/embedding.md` 嵌入（容器里放原图作回退，一个脚本，一次调用）。播放器离屏自停、对要求减少动态的人显示原图、带暂停按钮，这些都要保留。告诉使用者：让什么活了、为什么，什么故意留着不动，哪里没做好；之后的修改用感觉的话来谈（更静、更活、更有景深、天气慢一点），由你翻译成参数。
 
@@ -114,7 +103,7 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
 | 依赖、父子与深度 | `references/motion.md`；`runtime/src/03-layers.js` | 刚体可完整继承；变形附着是近似；复杂关节、闭环、反射耦合不自动支持 |
 | 安静段、暂停与唤醒 | `references/runtime-rest-contract.md`；`runtime/src/04-mount.js` | 不猜字段；`seek(0)` 与原图回退分开 |
 | 固定层与透明度 | `references/motion.md`；`scripts/lp/bundle.py` | 固定区只是不透明原图上的原像素硬蒙版；缩放边缘另验 |
-| 观察与捕获 | `references/checking.md`；`node scripts/capture.mjs --help` | 主导动态全程、变化最大处、联合视角和实际尺寸；帧条不替代连续节奏 |
+| 观察与捕获 | `references/checking.md`；`bin/living-picture capture --help` | 主导动态全程、变化最大处、联合视角和实际尺寸；帧条不替代连续节奏 |
 | 网页接入 | `references/embedding.md` | 原图回退、单实例、减少动态、正确销毁 |
 
 交接时至少记下：原图身份、工作尺寸、画意和因果、关系、资产处理、动态与镜头参数、工具版本、验证范围和未决；如果触发规则第 8 条的真冲突，记下试过的替代、哪一项承载画意、公开让了什么。
@@ -125,6 +114,7 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
 - `scripts/picture.py`：`prepare`、`look`、`cut`、`bundle`、`diff`、`sheet`、`measure`、`palette`、`inspect`、`vision`、`dewatermark`、`rectify`（各有 `--help`）
 - `scripts/capture.mjs`：从打包好的页面取帧和短视频（有 ffmpeg 用它，没有就用 AVFoundation）
 - `scripts/lp/`：切层、补底、打包等工具代码；`tools.py` 是测量与检查；`watermark.py` 去平台水印；`photo.py` 拉正拍摄的作品照片；`apple.py` 调用 Mac 自带的 Vision
+- `tests/core/`：切层、补底、去水印、打包的快速测试（`python3 -m unittest discover -s tests/core`，几秒）
 - `tests/photo/`：拍摄校正的独立基准（模拟手机照片与真值，`make_photos.py` 生成，`bench.py` 打分）
 - `scripts/macos/`：按需编译的 Swift 小工具（Vision 识别、ImageIO 读图、AVFoundation 出视频），缓存在 `~/Library/Caches/living-picture`
 - `scripts/codex_bridge.py`：可选的 Codex 独立复审与补底指引；不带 `--consent-upload` 什么都不发送

@@ -7,7 +7,7 @@ Nothing leaves the machine. Vision downloads nothing; the helper `scripts/macos/
 ## Running it
 
 ```
-python3 scripts/picture.py vision <job>/work/picture.png --out <job>/work/vision
+bin/living-picture vision <job>/work/picture.png --out <job>/work/vision
 ```
 
 | Option | Use |

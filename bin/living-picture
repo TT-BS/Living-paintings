@@ -49,7 +49,7 @@ DEPS = (("numpy", "numpy"), ("scipy", "scipy"), ("PIL", "Pillow"))
 # yet capture still needs node and ffmpeg there.
 EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
 # Share platforms deliver far smaller pictures (the marked downloads seen here are 928-1440 px), while the watermark
-# search runs at full resolution: about 3 s and 0.15 GB per megapixel, 100 s and 2.4 GB on a 24 MP photo. So `new`
+# search runs at full resolution: about 1.2 s per megapixel, 23 s and 0.9 GB on a 19 MP picture. So `new`
 # searches only pictures up to this longer side; `picture.py dewatermark` still searches any picture by hand.
 WATERMARK_MAX_SIDE = 2560
 # The photo correction (picture.py rectify) keeps the work at its own detail in the photo, never enlarged, up to this
