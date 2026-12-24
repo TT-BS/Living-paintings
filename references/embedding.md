@@ -32,7 +32,7 @@ fetch('art/scene.json').then(r => {
 
 ## 加载体积
 
-- 打包时用`bundle --format lossless`：每层取PNG与无损WebP中较小者，解码像素相同；示例图连同原图回退从87 KB降到56 KB，笔触细密的画省得少。WebP需Safari 14以上。
+- 打包时用`bundle --format lossless`：每层取PNG与无损WebP中较小者，解码像素相同；示例图连同原图回退从91 KB降到60 KB，笔触细密的画省得少。WebP需Safari 14以上。
 - 服务器对`.js`、`.json`开启gzip或brotli（播放器约128 KB，gzip后约40 KB）；图片已压缩，不必再压。
 - 文件名不含版本号，重新打包后名字不变。要长期缓存，就把整个`site/`放进带版本的目录（如`art-v3/`）并改`base`；否则用`Cache-Control: no-cache`让浏览器每次核对。
 - 首屏的画：`<img>`先显示原图，不等脚本。脚本可加`defer`，挂载代码随之放到`DOMContentLoaded`之后。首屏以下的画，`<img>`加`loading="lazy"`，并在接近视口时才fetch场景与挂载。
