@@ -479,7 +479,7 @@ LP.Sway.prototype.step = function (t, dt) {
 LP.Sway.prototype.apply = function (pos, t) {
   var o = this.o, L = this.layer, rest = L.rest, n = L.n, lagN = (o.lag || 0) * 60, pw = o.power || 1.3;
   var fl = o.flutter || 0, rip = o.ripple || 0, ripN = (o.ripples || 1) * 6.283;
-  var fsc = o.flutterScale || 44, tt = t * (o.flutterRate || 2.4);
+  var fsc = o.flutterScale || 44, tt = t * LP.or(o.flutterRate, 2.4);
   var local = this.mode === 'none', wind = L.world.wind, lean = o.lean || null;
   if (lean && !Array.isArray(lean)) lean = [lean, lean];
   var top = L.rect[1], height = L.rect[3] || 1;
@@ -551,12 +551,12 @@ LP.Billow.prototype.step = function (t, dt) {
   var d = this.d, world = this.layer.world, wv = world.wind.at(this.at[0], this.at[1]), ws = Math.hypot(wv[0], wv[1]);
   this.gust = ws; this.wv = wv;
   this.x = this.sp.step(ws - (d.painted || 0), dt);
-  this.phase += dt * 6.283 * (d.waveSpeed || 1.1) * (0.5 + ws);
+  this.phase += dt * 6.283 * LP.or(d.waveSpeed, 1.1) * (0.5 + ws);
 };
 LP.Billow.prototype.apply = function (pos, t) {
   var d = this.d, n = this.layer.n, wd = this.layer.world.wind.dir, out = d.out || [wd[0], wd[1] - 0.35];
   var on = Math.hypot(out[0], out[1]) || 1, ox = out[0] / on, oy = out[1] / on;
-  var fill = (d.amount == null ? 14 : d.amount) * this.x, wave = (d.wave == null ? 4 : d.wave) * (0.2 + this.gust), waves = (d.waves || 1.3) * 6.283;
+  var fill = (d.amount == null ? 14 : d.amount) * this.x, wave = (d.wave == null ? 4 : d.wave) * (0.2 + this.gust), waves = LP.or(d.waves, 1.3) * 6.283;
   for (var i = 0; i < n; i++) {
     var w = this.w[i]; if (w < 0.004) continue;
     var k = fill * w + wave * w * (Math.sin(waves * this.s[i] - this.phase) + 0.4 * Math.sin(waves * 2.1 * this.s[i] - this.phase * 1.4 + 1.1));
@@ -589,13 +589,13 @@ LP.Undulate = function (layer, def) {
 };
 LP.Undulate.prototype.step = function (t, dt) {
   var L = this.layer, e = L.swim ? L.swim.effort : (this.d.ch ? L.world.ch.get(this.d.ch) : 0.3);
-  this.effort = e; this.phase += dt * 6.283 * (this.d.beat || 1.6) * (0.35 + 0.9 * e);
+  this.effort = e; this.phase += dt * 6.283 * LP.or(this.d.beat, 1.6) * (0.35 + 0.9 * e);
   this.bendNow = L.swim ? L.swim.bend : 0;
 };
 LP.Undulate.prototype.apply = function (pos) {
   var d = this.d, n = this.layer.n, wake = LP.smooth(0, 0.8, this.layer.world.time);
   var amp = (d.amp == null ? this.len * 0.09 : d.amp) * (0.25 + 0.75 * this.effort) * wake;
-  var waves = (d.waves || 0.9) * 6.283, stiff = d.stiff == null ? 0.25 : d.stiff, bend = this.bendNow * this.len;
+  var waves = LP.or(d.waves, 0.9) * 6.283, stiff = d.stiff == null ? 0.25 : d.stiff, bend = this.bendNow * this.len;
   for (var i = 0; i < n; i++) {
     var u = this.u[i], v = Math.max(0, (u - stiff) / (1 - stiff));
     var off = amp * v * v * Math.sin(waves * u - this.phase) + bend * v * v;
@@ -611,11 +611,11 @@ LP.makeRigid = function (layer, def) {
     return function (tm, dt) {
       var ang;
       if (def.drive === 'wind') {
-        var wv = world.wind.at(def.pivot[0], def.pivot[1] + (def.length || 40));
-        ang = st.sp.step(-wv[0] * (def.amp || 6) * LP.D2R, dt) + LP.D2R * (def.idle || 0.4) * LP.wander(tm * 0.5, st.seed);
+        var wv = world.wind.at(def.pivot[0], def.pivot[1] + LP.or(def.length, 40));
+        ang = st.sp.step(-wv[0] * LP.or(def.amp, 6) * LP.D2R, dt) + LP.D2R * LP.or(def.idle, 0.4) * LP.wander(tm * 0.5, st.seed);
       } else {
         st.phase += dt * 6.283 / (def.period || 3);
-        var a = (def.amp || 3) * (0.72 + 0.28 * LP.noise1(tm * 0.11 + st.seed)) * LP.smooth(0, def.rampUp == null ? 2.5 : def.rampUp, tm);
+        var a = LP.or(def.amp, 3) * (0.72 + 0.28 * LP.noise1(tm * 0.11 + st.seed)) * LP.smooth(0, def.rampUp == null ? 2.5 : def.rampUp, tm);
         ang = a * LP.D2R * Math.sin(st.phase);
       }
       layer.angle = ang;
@@ -625,9 +625,9 @@ LP.makeRigid = function (layer, def) {
   if (t === 'bob') {                   // something floating: drifts and tips a little, never the same twice
     var s2 = rng() * 100;
     return function (tm) {
-      var r = def.rate || 0.25, k = LP.smooth(0, 1.5, tm);
-      var dx = LP.wander(tm * r, s2) * (def.x || 2) * k, dy = LP.wander(tm * r * 1.3, s2 + 7) * (def.y || 2) * k;
-      var ang = LP.wander(tm * r * 0.9, s2 + 13) * (def.rot || 2) * LP.D2R * k;
+      var r = LP.or(def.rate, 0.25), k = LP.smooth(0, 1.5, tm);
+      var dx = LP.wander(tm * r, s2) * LP.or(def.x, 2) * k, dy = LP.wander(tm * r * 1.3, s2 + 7) * LP.or(def.y, 2) * k;
+      var ang = LP.wander(tm * r * 0.9, s2 + 13) * LP.or(def.rot, 2) * LP.D2R * k;
       var c = def.at || [layer.rect[0] + layer.rect[2] / 2, layer.rect[1] + layer.rect[3] / 2];
       LP.setXf(layer, c[0], c[1], ang, dx, dy, 1);
     };
@@ -732,7 +732,7 @@ LP.Layer.prototype.buildSprites = function () {
         if (g.a[ni] >= 0.2 && !lab[ni]) { lab[ni] = id; st.push(ni); }
       }
     }
-    b[5] = b[4] * g.sx * g.sy < (sd.min || 10) ? 1 : 0;       // too small to be a piece: it stays painted where it is
+    b[5] = b[4] * g.sx * g.sy < LP.or(sd.min, 10) ? 1 : 0;       // too small to be a piece: it stays painted where it is
     boxes.push(b);
   }
   var copies = sd.copies || 1, S = [];
@@ -743,6 +743,7 @@ LP.Layer.prototype.buildSprites = function () {
              hx: r[0] + x0 + w / 2, hy: r[1] + y0 + h / 2, x: 0, y: 0, a: 0, sc: 1, al: k > 0 ? 0 : 1, clone: k > 0,
              seed: rng() * 100, mode: k > 0 ? 'wait' : 'rest', until: 0, vx: 0, vy: 0, depth: 0, still: !!bb[5] });
   }
+  if (S.length > 16383) throw new Error('living-picture: layer ' + this.id + ' splits into ' + S.length + ' pieces, more than one mesh can index (16383); use fewer copies or a larger sprites.min');
   this.sprites = S; this.sd = sd; this.n = S.length * 4; this.count = S.length * 6;
   this.pos = new Float32Array(this.n * 2); this.depth = new Float32Array(this.n); this.fade = new Float32Array(this.n);
   var uv = new Float32Array(this.n * 2), idx = new Uint16Array(this.count), base = this.depthAt(r[0] + r[2] / 2, r[1] + r[3] / 2);
@@ -756,7 +757,7 @@ LP.Layer.prototype.buildSprites = function () {
     s.x = s.hx; s.y = s.hy;
     if (sd.region && !s.clone && LP.spriteRegionAlpha(LP.spriteFootprint(s), sd.region, 0) === 0)
       throw new Error('living-picture: original sprite in ' + this.id + ' does not fit its region; expand the region or select a different source mark');
-    s.until = s.clone ? rng.range(0.5, sd.spawn || 14) : rng.pick(sd.release || [1, 9]);
+    s.until = s.clone ? rng.range(0.5, LP.or(sd.spawn, 14)) : rng.pick(sd.release || [1, 9]);
   }
   this.bPos = gl.createBuffer(); this.bUv = gl.createBuffer(); this.bDepth = gl.createBuffer(); this.bIdx = gl.createBuffer(); this.bFade = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, this.bUv); gl.bufferData(gl.ARRAY_BUFFER, uv, gl.STATIC_DRAW);
@@ -776,13 +777,13 @@ LP.Layer.prototype.stepSprites = function (t, dt) {
     if (s.still) { s.al = 1; s.x = s.hx; s.y = s.hy; continue; }
     if (this.kind === 'flit') {          // a butterfly: flutters about a home, sometimes settles
       if (t >= s.until) { s.mode = s.mode === 'fly' ? 'rest' : 'fly'; s.until = t + (s.mode === 'fly' ? rng.pick(sd.flight || [3, 8]) : rng.pick(sd.pause || [1.5, 5])); }
-      var roam = (sd.roam || 0.07) * W, k = s.mode === 'fly' ? 1 : 0;
+      var roam = LP.or(sd.roam, 0.07) * W, k = s.mode === 'fly' ? 1 : 0;
       s.go = (s.go || 0) + (k - (s.go || 0)) * Math.min(1, dt * 1.5);
       var tx = s.hx + LP.wander(t * 0.22, s.seed) * roam * s.go, ty = s.hy + LP.wander(t * 0.27, s.seed + 5) * roam * 0.7 * s.go - s.go * roam * 0.15;
       s.vx = (tx - s.x) * 2.2; s.vy = (ty - s.y) * 2.2;
       s.x += s.vx * dt; s.y += s.vy * dt + Math.sin(t * 9 + s.seed) * 0.25 * s.go;
       s.a = LP.clamp(s.vx * 0.01, -0.5, 0.5);
-      var beat = sd.beat || 9;
+      var beat = LP.or(sd.beat, 9);
       s.flap = 1 - (0.25 + 0.65 * s.go) * (0.5 + 0.5 * Math.sin(t * beat * 6.283 + s.seed));   // wings close and open
       s.al = 1;
       continue;
@@ -797,13 +798,13 @@ LP.Layer.prototype.stepSprites = function (t, dt) {
       s.a += s.vx * dt * 0.03;
       s.al = Math.min(1, s.al + dt * 2);
       if (s.flap != null) s.flap += (1 - s.flap) * Math.min(1, dt * 3);     // a landed flake settles flat
-      if (s.x < box[0] - 20 || s.x > box[2] + 20) { s.mode = 'wait'; s.until = t + rng.range(0.5, sd.respawn || 6); s.al = 0; s.lying = false; }
+      if (s.x < box[0] - 20 || s.x > box[2] + 20) { s.mode = 'wait'; s.until = t + rng.range(0.5, LP.or(sd.respawn, 6)); s.al = 0; s.lying = false; }
       continue;
     }
     if (s.mode === 'rest') {             // still where it was painted, until its moment comes
       s.al = 1; s.x = s.hx; s.y = s.hy; s.a = 0; s.flap = null;
       var wv0 = world.wind.at(s.hx, s.hy);
-      if (t >= s.until || (sd.gustRelease !== false && Math.hypot(wv0[0], wv0[1]) > (sd.threshold || 0.7) && LP.hash(s.seed + Math.floor(t)) < dt * 2.5)) { s.mode = 'fly'; s.t0 = t; s.vx = 0; s.vy = 0; }
+      if (t >= s.until || (sd.gustRelease !== false && Math.hypot(wv0[0], wv0[1]) > LP.or(sd.threshold, 0.7) && LP.hash(s.seed + Math.floor(t)) < dt * 2.5)) { s.mode = 'fly'; s.t0 = t; s.vx = 0; s.vy = 0; }
     } else if (s.mode === 'wait') {
       s.al = 0;
       if (t >= s.until) {                // enter from upwind or from above
@@ -814,8 +815,8 @@ LP.Layer.prototype.stepSprites = function (t, dt) {
       }
     } else {                             // adrift: falling, carried by the wind, rocking as it goes
       var wv = world.wind.at(s.x, s.y), age = t - s.t0;
-      var rock = Math.sin(age * (sd.rock || 2.4) + s.seed);
-      var ax = wv[0] * carry + rock * fall * 0.7, ay = fall * (0.75 + 0.35 * Math.cos(age * (sd.rock || 2.4) * 2 + s.seed)) + wv[1] * carry * 0.6;
+      var rate = LP.or(sd.rock, 2.4), rock = rate ? Math.sin(age * rate + s.seed) : 0;
+      var ax = wv[0] * carry + rock * fall * 0.7, ay = fall * (0.75 + 0.35 * Math.cos(age * rate * 2 + s.seed)) + wv[1] * carry * 0.6;
       s.vx += (ax - s.vx) * Math.min(1, dt * 1.6); s.vy += (ay - s.vy) * Math.min(1, dt * 1.6);
       s.x += s.vx * dt; s.y += s.vy * dt;
       s.a += dt * ((sd.spin == null ? 1.2 : sd.spin) * rock + wv[0] * (sd.windSpin == null ? 2.5 : sd.windSpin));
@@ -830,9 +831,9 @@ LP.Layer.prototype.stepSprites = function (t, dt) {
         if (s.land == null) s.land = sd.ground + (H - sd.ground) * (0.08 + 0.84 * ((s.seed * 7.31) % 1));
         if (s.y >= s.land) { s.mode = 'lie'; s.lying = true; s.vx *= 0.3; s.land = null; }
       }
-      if (out) { s.mode = 'wait'; s.until = t + rng.range(0.3, sd.respawn || 6); s.al = 0; }
+      if (out) { s.mode = 'wait'; s.until = t + rng.range(0.3, LP.or(sd.respawn, 6)); s.al = 0; }
     }
-    if (s.mode === 'fade') { var e = (t - s.t0) / (sd.linger || 2.5); s.al = s.al0 * (1 - LP.ease(e)); if (e >= 1) { s.mode = 'wait'; s.until = t + rng.range(0.3, sd.respawn || 6); } }
+    if (s.mode === 'fade') { var e = (t - s.t0) / (sd.linger || 2.5); s.al = s.al0 * (1 - LP.ease(e)); if (e >= 1) { s.mode = 'wait'; s.until = t + rng.range(0.3, LP.or(sd.respawn, 6)); } }
   }
 };
 LP.Layer.prototype.writeSprites = function () {

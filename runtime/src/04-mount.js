@@ -182,7 +182,7 @@ LP.mount = function (target, scene, opts) {
       if (fw) {
         var fk = 1;
         if (fw.gust) { var fc = fw.at || [L.rect[0] + L.rect[2] / 2, L.rect[1] + L.rect[3] / 2], wv = world.wind.at(fc[0], fc[1]); fk = Math.max(0.2, 1 + fw.gust * (Math.hypot(wv[0], wv[1]) - 0.3)); }
-        L.flowPhase = (L.flowPhase || 0) + STEP * (fw.speed || 8) / (fw.reach || 18) * fk;
+        L.flowPhase = (L.flowPhase || 0) + STEP * LP.or(fw.speed, 8) / (fw.reach || 18) * fk;
       }
       if (!L.def.fixed) L.step(t, STEP);
     });

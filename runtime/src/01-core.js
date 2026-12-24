@@ -41,6 +41,8 @@ LP.noise2 = function (x, y) {
 LP.wander = function (x, seed) {
   return (LP.noise1(x + seed * 17.3) - 0.5) * 1.4 + (LP.noise1(x * 2.37 + seed * 5.1 + 40) - 0.5) * 0.6;
 };
+/* a setting, or its default when it is not given: a written 0 is a value, not a gap */
+LP.or = function (v, d) { return v == null ? d : v; };
 LP.clamp = function (x, a, b) { return x < a ? a : (x > b ? b : x); };
 LP.lerp = function (a, b, t) { return a + (b - a) * t; };
 LP.smooth = function (a, b, x) { var t = LP.clamp((x - a) / (b - a || 1e-9), 0, 1); return t * t * (3 - 2 * t); };

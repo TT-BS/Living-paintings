@@ -14,6 +14,7 @@ import os
 
 from PIL import Image, ImageChops
 from . import imgops as image_io
+from . import scenecheck
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -263,6 +264,14 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     scene_dir = os.path.dirname(os.path.abspath(scene_path))
     with open(scene_path, encoding="utf-8") as f:
         scene = json.load(f)
+    js = runtime_js()
+    hook_text = ""
+    if scene.get("hooks"):
+        with open(os.path.join(scene_dir, scene["hooks"]), encoding="utf-8") as f:
+            hook_text = f.read()
+    warnings = scenecheck.check(scene, js, hook_text)
+    for w in warnings:
+        log("WARNING: " + w)
     work = scene.pop("work", "work")
     if not os.path.isabs(work):
         work = os.path.join(scene_dir, work)
@@ -365,8 +374,7 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     hooks = scene.pop("hooks", None)
     if hooks:
         import hashlib
-        with open(os.path.join(scene_dir, hooks), encoding="utf-8") as f:
-            hooks_src = f.read().strip().rstrip(";")
+        hooks_src = hook_text.strip().rstrip(";")
         scene["hooksId"] = "h" + hashlib.sha256(hooks_src.encode("utf-8")).hexdigest()[:10]
     # the closing bracket goes on its own line, so a trailing // comment in the file cannot swallow it
     reg = ('(window.LivingPictureHooks = window.LivingPictureHooks || {})["%s"] = (\n%s\n);\n'
@@ -395,7 +403,6 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     }
     if not scene["assetContract"]["all_layer_encodings_lossless"]:
         log("WARNING: explicit layer encoding changed pixels; original fallback remains lossless, active-layer equality is not claimed")
-    js = runtime_js()
     with open(os.path.join(site, "living-picture.js"), "w", encoding="utf-8") as f:
         f.write(js)
     with open(os.path.join(site, "scene.json"), "w", encoding="utf-8") as f:
@@ -422,4 +429,4 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
         f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline))
     log("bundled %d layers, %.0f KB of images -> %s" % (len(scene["layers"]), total / 1024.0, single))
     return {"page": single, "site": site, "layers": len(scene["layers"]), "image_kb": round(total / 1024.0),
-            "asset_contract": scene["assetContract"]}
+            "scene_warnings": warnings, "asset_contract": scene["assetContract"]}
