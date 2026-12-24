@@ -30,9 +30,18 @@ def runtime_js():
 
 
 def _encode(im, fmt, quality):
-    """Encode one layer. "auto" keeps a layer lossless when that costs little
+    """Encode one layer. "lossless" is the smaller of PNG and lossless WebP, the same
+    pixels either way. "auto" keeps a layer lossless when that costs little
     (flat colour, line art, small cut-outs) and otherwise uses lossy WebP."""
     buf = _io.BytesIO()
+    if fmt == "lossless":
+        png = _encode(im, "png", quality)
+        if max(im.size) > 16383:                 # WebP's limit
+            return png
+        # exact: the colour under full transparency is kept too
+        im.save(buf, "WEBP", lossless=True, exact=True, quality=70, method=4)
+        webp = buf.getvalue()
+        return (webp, "image/webp") if len(webp) < len(png[0]) and _same_pixels(im, webp) else png
     if fmt == "png":
         im.save(buf, "PNG", optimize=True)
         return buf.getvalue(), "image/png"
@@ -301,6 +310,11 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
         name = "layers/%s.%s" % (ref, {"image/png": "png", "image/jpeg": "jpg"}.get(mime, "webp"))
         with open(os.path.join(site, name), "wb") as f:
             f.write(data)
+        # A reused output directory must not ship this layer a second time in its former format.
+        for ext in ("png", "jpg", "webp"):
+            old = "layers/%s.%s" % (ref, ext)
+            if old != name and old not in assets and os.path.exists(os.path.join(site, old)):
+                os.remove(os.path.join(site, old))
         L["src"] = name
         assets[name] = _uri(data, mime)
         total += len(data)

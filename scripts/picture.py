@@ -286,8 +286,8 @@ def main():
     p.add_argument("--out", required=True, help="output folder (gets index.html and site/)")
     p.add_argument("--title")
     p.add_argument("--alt", help="alt text for the fallback image")
-    p.add_argument("--format", default="png", choices=["auto", "webp", "png"],
-                   help="layer images: png (default, lossless); auto or webp explicitly allow lossy layers, reported separately from exact original fallback")
+    p.add_argument("--format", default="png", choices=["auto", "webp", "png", "lossless"],
+                   help="layer images: png (default, lossless); lossless keeps the same pixels in PNG or WebP, whichever is smaller; auto or webp explicitly allow lossy layers, reported separately from exact original fallback")
     p.add_argument("--quality", type=int, default=92, help="quality of lossy layers")
     p.add_argument("--bg", default="#f3f1ec", help="page background of the demo page")
     p.set_defaults(fn=cmd_bundle)

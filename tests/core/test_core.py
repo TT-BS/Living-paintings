@@ -3,17 +3,19 @@
 They pin the promises the speed work relies on: the cropped morphology equals the full-frame
 transform, and the patch fill is deterministic and matches a plain reference of its distance.
 """
+import json
 import os
 import sys
 import tempfile
 import unittest
 
 import numpy as np
+from PIL import Image
 from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
 from lp import imgops as io  # noqa: E402
-from lp import inpaint, layers  # noqa: E402
+from lp import bundle, inpaint, layers, watermark  # noqa: E402
 
 
 def _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs):
@@ -121,6 +123,71 @@ class Cut(unittest.TestCase):
         self.assertEqual(cold, warm)
         self.assertIn("layer-blue.jpg", cold)
         self.assertLess(man["rest_error"]["mean"], 0.005)
+
+
+class Watermark(unittest.TestCase):
+    def test_median_on_tiles_equals_the_plain_filter(self):
+        rng = np.random.default_rng(3)
+        for shape in ((40, 60), (97, 200), (3, 80), (193, 96)):
+            L = rng.random(shape).astype(np.float32)
+            wanted = np.zeros(shape, bool)
+            wanted[shape[0] // 2:, :shape[1] // 3] = True
+            for size in (3, 7, 11):
+                got = watermark._median_near(L, wanted, size)
+                np.testing.assert_array_equal(got[wanted], ndi.median_filter(L, size=size)[wanted])
+
+    def test_opening_by_distance_equals_the_disc(self):
+        rng = np.random.default_rng(4)
+        for k in (2, 3, 5, 8):
+            disc = np.hypot(*np.mgrid[-k:k + 1, -k:k + 1]) <= k
+            for share in (0.4, 0.55, 0.9):
+                blob = ndi.gaussian_filter(rng.random((70, 90)), 3) < np.quantile(
+                    ndi.gaussian_filter(rng.random((70, 90)), 3), share)
+                np.testing.assert_array_equal(watermark._open_disc(blob, k), ndi.binary_opening(blob, structure=disc))
+
+    def test_transparency_is_kept(self):
+        y, x = np.mgrid[0:200, 0:300]
+        pic = np.dstack([40 + x // 5, 60 + y // 4, 90 + x // 10, np.where(x < 40, 0, 255)]).astype(np.uint8)
+        pic[140:162, 210:262, :3] = 235                             # the pill, and strokes of white type under it
+        pic[146:156, 220:252:6, :3] = 80
+        for left in range(186, 262, 6):
+            pic[168:178, left:left + 2, :3] = 250
+        with tempfile.TemporaryDirectory() as folder:
+            src, dst = os.path.join(folder, "in.png"), os.path.join(folder, "out.png")
+            Image.fromarray(pic).save(src)
+            watermark.run(src, dst, pill=[204, 134, 268, 166], line=[180, 164, 266, 182])
+            with Image.open(dst) as im:
+                self.assertEqual(im.mode, "RGBA")
+                np.testing.assert_array_equal(np.asarray(im)[..., 3], pic[..., 3])
+
+
+class Bundle(unittest.TestCase):
+    def test_lossless_layers_and_escaped_text(self):
+        y, x = np.mgrid[0:60, 0:80]
+        pic = np.dstack([x * 3, y * 4, x + y]).astype(np.uint8)
+        layer = np.dstack([pic, np.where(x > 40, 255, 0)]).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, "work", "layers"))
+            Image.fromarray(pic).save(os.path.join(folder, "work", "picture.png"))
+            Image.fromarray(layer).save(os.path.join(folder, "work", "layers", "a.png"))
+            with open(os.path.join(folder, "work", "layers.json"), "w") as f:
+                json.dump({"size": [80, 60], "layers": [{"id": "a", "src": "layers/a.png", "rect": [0, 0, 80, 60]}]}, f)
+            with open(os.path.join(folder, "scene.json"), "w") as f:
+                json.dump({"layers": [{"id": "a", "note": "</script><b>"}]}, f)
+            out = os.path.join(folder, "out")
+            for fmt in ("png", "lossless", "png"):          # one folder, formats changing: no second copy stays behind
+                rep = bundle.bundle(os.path.join(folder, "scene.json"), out, title="<i>T</i>", alt='a "b"', fmt=fmt,
+                                    log=lambda m: None)
+                self.assertTrue(rep["asset_contract"]["all_layer_encodings_lossless"])
+                files = os.listdir(os.path.join(out, "site", "layers"))
+                self.assertEqual(len(files), 1)
+                with Image.open(os.path.join(out, "site", "layers", files[0])) as im:
+                    np.testing.assert_array_equal(np.asarray(im.convert("RGBA")), layer)
+            with open(os.path.join(out, "index.html"), encoding="utf-8") as f:
+                page = f.read()
+        self.assertNotIn("</script><b>", page)
+        self.assertNotIn("<i>T</i>", page)
+        self.assertIn('alt="a &quot;b&quot;"', page)
 
 
 if __name__ == "__main__":
