@@ -1649,8 +1649,9 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         res = [s["resid"] for s in c["ref"]["sides"] if s["resid"] is not None]
         straight = 1.0 if not res else float(np.clip(1.2 - max(res) / (0.0015 * diag + 0.5), 0, 1))
         # the weakest side decides, eased a little by strong others: a pale sky against a pale wall hides part of one
-        # side of a work whose other three are plain to see
-        held = sup if sup < 0.45 else 0.7 * sup + 0.3 * float(np.mean([s["support"] for s in c["ref"]["sides"]]))
+        # side of a work whose other three are plain to see. Only for one that fills a fair part of the photo: lines
+        # inside a painting make small, half-supported quads by chance
+        held = sup if sup < 0.45 or _area(c["quad"]) < 0.15 * W * H else 0.7 * sup + 0.3 * float(np.mean([s["support"] for s in c["ref"]["sides"]]))
         conf = float(np.clip((held - 0.3) / 0.5, 0, 1)) * straight
         if c.get("vision"):
             conf = max(conf, 0.5 * conf + 0.5 * c["vision"] * min(1.0, sup / 0.5))
@@ -1916,7 +1917,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if whole and found is None and cam["camera_photo"]:
         # a likely work inside the photo, not found surely enough to crop: then the even border is the wall, not the
         # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
-        unsure = next((c for c in cands if c["conf"] >= 0.15 and c["area"] <= 0.9), None)
+        unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
         if unsure:
             evid, kind = None, "none"
 
