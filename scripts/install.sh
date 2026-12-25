@@ -17,7 +17,11 @@
 #           reads only this folder: current Codex reads both, and two links can list the skill twice
 #   cli     ~/.local/bin/living-picture               with --with-cli (or --only cli)
 # --uninstall looks at every target unless --only narrows it.
+# Exit code: 0 when everything asked for is in place, 1 when a target could not be linked (each one says why and what to
+# do), 2 for a wrong option or a folder this cannot work from.
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi  # started as `sh install.sh`, where sh is not bash
 set -euo pipefail
+unset CDPATH  # with it set, cd prints the folder it goes to, which would end up inside the paths found below
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }  # the comment block above
 fail() { printf 'install.sh: %s\n' "$1" >&2; exit 2; }
@@ -33,7 +37,7 @@ while [ $# -gt 0 ]; do
       ONLY="$2"; ONLY_GIVEN=1; shift ;;
     --only=*) ONLY="${1#--only=}"; ONLY_GIVEN=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) printf 'install.sh: unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) fail "unknown option: $1 (the options are --apply, --with-cli, --uninstall, --only LIST; --help explains them)" ;;
   esac
   shift
 done
@@ -69,17 +73,22 @@ done
 SRC="$(cd -P "$(dirname "$self")/.." && pwd -P)"
 NAME="living-picture"
 if [ ! -f "$SRC/SKILL.md" ]; then
-  printf 'install.sh: %s has no SKILL.md; run the script from inside the skill folder\n' "$SRC" >&2
-  exit 2
+  fail "$SRC has no SKILL.md; run the script where it is, inside the skill folder: bash FOLDER/scripts/install.sh"
 fi
+case "${HOME:-}" in
+  /*) ;;
+  *) fail "HOME is not set to your home folder, so there is nowhere to install to; run this from your own terminal" ;;
+esac
 
 CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
 AGENTS_DIR="$HOME/.agents"
 CLI_DIR="$HOME/.local/bin"
-CHANGES=0 SKIPPED=0 HERE_AGENTS=0 HERE_CODEX=0
+CHANGES=0 SKIPPED=0 FAILED=0 HERE_CLAUDE=0 HERE_AGENTS=0 HERE_CODEX=0
 
 say() { printf '%s\n' "$*"; }
+# a path as it can be pasted into a command (printf %q turns Chinese names into octal codes)
+quoted() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # The physical path of a file or folder, following symlinks; empty when it does not resolve.
 real() {
@@ -99,11 +108,17 @@ real() {
   return 0
 }
 
+# run WHY COMMAND...: do it, or print it in a dry run. A command that fails leaves its own words on stderr; WHY says what
+# to do, and the other targets go on.
 run() {
-  CHANGES=$((CHANGES + 1))
+  local why="$1"; shift
   if [ "$APPLY" = 1 ]; then
-    "$@"
+    if "$@"; then CHANGES=$((CHANGES + 1)); return 0; fi
+    printf 'install.sh: %s\n' "$why" >&2
+    FAILED=$((FAILED + 1))
+    return 1
   else
+    CHANGES=$((CHANGES + 1))
     printf '         would run:'
     printf ' %q' "$@"
     printf '\n'
@@ -111,7 +126,7 @@ run() {
 }
 
 here() {  # remember which Codex folders lead here, to warn about a double listing
-  case "$1" in agents) HERE_AGENTS=1 ;; codex) HERE_CODEX=1 ;; esac
+  case "$1" in claude) HERE_CLAUDE=1 ;; agents) HERE_AGENTS=1 ;; codex) HERE_CODEX=1 ;; esac
 }
 
 # link LABEL WHY_NOT DEST TARGET: make DEST a symlink to TARGET unless something is already there.
@@ -127,7 +142,12 @@ link() {
       say "ok       $label: $dest already links here"
       here "$label"
     else
-      say "skip     $label: $dest is a symlink to $(readlink "$dest"), not to this folder; left alone"
+      if [ -e "$dest" ]; then
+        say "skip     $label: $dest is a symlink to $(readlink "$dest"), not to this folder; left alone, so that one stays in use"
+      else
+        say "skip     $label: $dest is a symlink to $(readlink "$dest"), which is not there (moved or deleted?); left alone"
+      fi
+      say "         To use this folder instead: rm $(quoted "$dest"), then run this again"
       SKIPPED=$((SKIPPED + 1))
     fi
     return 0
@@ -137,15 +157,21 @@ link() {
       say "ok       $label: $dest is this folder"
       here "$label"
     else
-      say "skip     $label: $dest already exists (a real folder or file, not a link here); left alone"
+      say "skip     $label: $dest already exists (a real folder or file, not a link here); left alone, so that one stays in use"
+      say "         To use this folder instead, move it out of the skills folder, for example: mv $(quoted "$dest") $(quoted "$HOME/$NAME-old"), then run this again"
       SKIPPED=$((SKIPPED + 1))
     fi
     return 0
   fi
   say "link     $label: $dest -> $target"
+  local dir
+  dir="$(dirname "$dest")"
+  if [ ! -d "$dir" ]; then
+    run "$label was not linked: the folder $dir could not be made; check its permissions, and that no file has that name" \
+      mkdir -p "$dir" || return 0
+  fi
+  run "$label was not linked: check the permissions of $dir" ln -s "$target" "$dest" || return 0
   here "$label"
-  [ -d "$(dirname "$dest")" ] || run mkdir -p "$(dirname "$dest")"
-  run ln -s "$target" "$dest"
 }
 
 # unlink_ours LABEL DEST TARGET: remove DEST only if it is a symlink resolving to TARGET.
@@ -154,7 +180,8 @@ unlink_ours() {
   if [ -L "$dest" ]; then
     if [ -n "$(real "$dest")" ] && [ "$(real "$dest")" = "$(real "$target")" ]; then
       say "remove   $label: $dest (a link here; the folder itself is untouched)"
-      run rm "$dest"  # rm without -r on a symlink removes only the link
+      # rm without -r on a symlink removes only the link
+      run "$label was not removed: check the permissions of $(dirname "$dest")" rm "$dest" || return 0
     else
       say "skip     $label: $dest points to $(readlink "$dest"), not here; left alone"
       SKIPPED=$((SKIPPED + 1))
@@ -195,7 +222,10 @@ else
     link cli "" "$CLI_DIR/$NAME" "$SRC/bin/$NAME"
     case ":$PATH:" in
       *":$CLI_DIR:"*) ;;
-      *) say "note     cli: $CLI_DIR is not on PATH; add to ~/.zprofile: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+      *)
+        profile="~/.zprofile"
+        case "${SHELL:-}" in */bash) if [ "$(uname)" = Darwin ]; then profile="~/.bash_profile"; else profile="~/.profile"; fi ;; esac
+        say "note     cli: $CLI_DIR is not on PATH; add to $profile: export PATH=\"\$HOME/.local/bin:\$PATH\", then open a new terminal" ;;
     esac
   fi
   # the other folder may already lead here from an earlier install, so look at both
@@ -207,12 +237,25 @@ else
   fi
 fi
 
-if [ "$CHANGES" = 0 ]; then
+if [ "$CHANGES" = 0 ] && [ "$FAILED" = 0 ]; then
   say "nothing to change ($SKIPPED skipped)."
 elif [ "$APPLY" = 1 ] && [ "$UNINSTALL" = 1 ]; then
-  say "done: $CHANGES link(s) removed, $SKIPPED skipped."
+  say "done: $CHANGES link(s) removed, $SKIPPED skipped, $FAILED failed."
 elif [ "$APPLY" = 1 ]; then
-  say "done: $CHANGES change(s), $SKIPPED skipped. Claude Code: /$NAME (picked up live). Codex: \$$NAME or /skills."
+  say "done: $CHANGES change(s), $SKIPPED skipped, $FAILED failed."
 else
   say "$CHANGES change(s) planned, $SKIPPED skipped. Run again with --apply to make them."
 fi
+if [ "$APPLY" = 1 ] && [ "$UNINSTALL" = 0 ]; then
+  if [ "$HERE_CLAUDE" = 1 ]; then say "In Claude Code: /$NAME (picked up live)."; fi
+  if [ "$HERE_AGENTS" = 1 ] || [ "$HERE_CODEX" = 1 ]; then say "In Codex: \$$NAME or /skills."; fi
+  if [ "$HERE_CLAUDE$HERE_AGENTS$HERE_CODEX" = 000 ] && [ "$SKIPPED" = 0 ] && [ "$FAILED" = 0 ] && [ "$TARGETS" != " cli" ]; then
+    say "No agent uses the skill yet: neither Claude Code nor Codex has been set up here. Start one of them once, then run this again."
+  fi
+  if [ "$SKIPPED" != 0 ]; then
+    printf 'install.sh: %s target(s) still lead somewhere else; the lines marked "skip" say what to do\n' "$SKIPPED" >&2
+  fi
+fi
+if [ "$FAILED" != 0 ]; then exit 1; fi
+if [ "$SKIPPED" != 0 ] && [ "$APPLY" = 1 ] && [ "$UNINSTALL" = 0 ]; then exit 1; fi
+exit 0

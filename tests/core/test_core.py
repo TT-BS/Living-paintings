@@ -460,6 +460,26 @@ class CommandLine(unittest.TestCase):
             self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
             self.assertIn(word, o["error"])
 
+    def test_the_installer_says_what_it_did_not_do(self):
+        sh = ["bash", os.path.join(ROOT, "scripts", "install.sh")]
+        env = dict(self.env, CDPATH=".:/tmp", CLAUDE_CONFIG_DIR=os.path.join(self.d, ".claude"), CODEX_HOME=os.path.join(self.d, ".codex"))
+
+        def install(*args):
+            r = subprocess.run(sh + list(args), capture_output=True, text=True, env=env, cwd=ROOT)
+            return r.returncode, r.stdout, r.stderr
+        os.makedirs(os.path.join(self.d, ".claude", "skills"))
+        link = os.path.join(self.d, ".claude", "skills", "living-picture")
+        for _ in range(2):
+            self.assertEqual(install("--apply", "--with-cli")[0], 0)
+            self.assertEqual(os.path.realpath(link), os.path.realpath(ROOT))
+        os.remove(link)
+        os.symlink("/gone/living-picture", link)
+        code, out, err = install("--apply")
+        self.assertEqual((code, os.readlink(link)), (1, "/gone/living-picture"))
+        self.assertIn("rm '", out)
+        self.assertNotIn("In Claude Code", out)
+        self.assertEqual(install("--aply")[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
