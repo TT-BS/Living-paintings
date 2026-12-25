@@ -20,6 +20,8 @@ fetch('art/scene.json').then(r => {
 </script>
 ```
 
+也可以不写脚本：容器加`data-living-picture="art/scene.json"`，页面只引用`hooks.js`（若有）和`living-picture.js`，播放器自行读取并挂载；`site/index.html`就是这样写的。网站的Content-Security-Policy禁止内联脚本时用这种方式，只需`script-src`、`connect-src`、`img-src`允许这些文件所在的源。素材放在别的域名时，该域名要返回`Access-Control-Allow-Origin`，否则WebGL不能读图层，画面停在原图。
+
 若scene引用hooksId，先加载bundle生成的hooks.js，再挂载。自包含页已经处理hooks与assets，不要重复执行第二次挂载。组件离开时调用`LivingPicture.unmount(element)`；它也取消尚未完成的autoMount请求。手动fetch的取消由组件负责，已卸载组件不能再mount。
 
 ## 状态约定
