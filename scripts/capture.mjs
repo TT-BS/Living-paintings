@@ -79,6 +79,9 @@ process.on('uncaughtException', (e) => {
   giveUp(plain(e), 1);
 });
 
+// Times and channel values as reported: three decimals. What is captured is worked out from the full ones.
+const r3 = (v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
+
 // The option probably meant by a misspelt one: the fewest letters to change, if few.
 function nearest(word) {
   const cost = (a, b) => { let d = [...Array(b.length + 1).keys()];
@@ -311,7 +314,7 @@ try {
     const t1 = await evaluate('window.__lp.world.time');
     await new Promise((r) => setTimeout(r, probe * 1000));
     const st = await evaluate('({playing: window.__lp.playing, reduced: window.__lp.reduced, time: window.__lp.world.time})');
-    console.log(JSON.stringify({ page, probe_seconds: probe, reduced_motion_emulated: !!A['reduced-motion'], playing: st.playing, player_reduced: st.reduced, time_before: t1, time_after: st.time }));
+    console.log(JSON.stringify({ page, probe_seconds: probe, reduced_motion_emulated: !!A['reduced-motion'], playing: st.playing, player_reduced: st.reduced, time_before: r3(t1), time_after: r3(st.time) }));
     throw { quiet: true };
   }
   if (A.bench) {
@@ -380,7 +383,7 @@ try {
       let name = `${prefix}_t${t.toFixed(2).padStart(5, '0')}`;
       if (written.some((f) => path.basename(f).startsWith(name + '.'))) name += `_k${k}`;
       await grab(path.join(out, `${name}.${ext}`), k);
-      if (A.eval) (result.evals = result.evals || []).push({ t, value: await evaluate(`(function(lp, world){ return (${A.eval}); })(window.__lp, window.__lp.world)`) });
+      if (A.eval) (result.evals = result.evals || []).push({ t: r3(t), value: await evaluate(`(function(lp, world){ return (${A.eval}); })(window.__lp, window.__lp.world)`) });
       if (A.channels || A.track) samples.push({ t, v: await evaluate(`(function(lp, world){ return {
         ch: ${JSON.stringify(chNames)}.map(function (n) { return world.ch.v[n] == null ? null : world.ch.v[n]; }),
         tr: ${JSON.stringify(tracks)}.map(function (k) { var p = lp.probe(k[0], k[1], k[2]); return Math.hypot(p[0], p[1]); }) }; })(window.__lp, window.__lp.world)`) });
@@ -394,21 +397,21 @@ try {
         const peaks = [];
         for (let i = 0; i < vals.length; i++) {
           if (mag[i] >= 0.5 * top && top > 0 && (i === 0 || mag[i] >= mag[i - 1]) && (i === vals.length - 1 || mag[i] > mag[i + 1]))
-            peaks.push([samples[i].t, Math.round(vals[i] * 1000) / 1000]);
+            peaks.push([r3(samples[i].t), r3(vals[i])]);
         }
         peaks.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
-        result.channels[n] = { min: Math.min(...vals), max: Math.max(...vals), peaks: peaks.slice(0, 10).sort((a, b) => a[0] - b[0]) };
+        result.channels[n] = { min: r3(Math.min(...vals)), max: r3(Math.max(...vals)), peaks: peaks.slice(0, 10).sort((a, b) => a[0] - b[0]) };
       });
     }
     if (A.track) {
       result.tracks = tracks.map((k, j) => {
         const d = samples.map((s) => s.v.tr[j]); const i = d.indexOf(Math.max(...d));
-        return { layer: k[0], at: [k[1], k[2]], max_px: Math.round(d[i] * 100) / 100, when: samples[i].t,
+        return { layer: k[0], at: [k[1], k[2]], max_px: Math.round(d[i] * 100) / 100, when: r3(samples[i].t),
                  median_px: Math.round([...d].sort((a, b) => a - b)[Math.floor(d.length / 2)] * 100) / 100 };
       });
     }
     result.frames = written.slice();
-    result.events = await evaluate('window.__lp.world.events || []');     // gusts and taps so far, with their times
+    result.events = (await evaluate('window.__lp.world.events || []')).map((e) => (e && e.t != null ? { ...e, t: r3(e.t) } : e));     // gusts and taps so far, with their times
   }
   if (video) {
     const dir = path.join(out, prefix + '_frames'); fs.mkdirSync(dir, { recursive: true });
