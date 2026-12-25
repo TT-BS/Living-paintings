@@ -6,12 +6,14 @@ transform, and the patch fill is deterministic and matches a plain reference of 
 import fcntl
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -836,12 +838,16 @@ SLOW = """#!/bin/sh
 if [ "$2" = rectify ] && [ -e "$HOLD" ]; then : > "$HOLD.busy"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi
 exec "$REAL_PYTHON" "$@"
 """
-# The command as another machine runs it that shares the folder, where a lock is known only to the machine that took it.
-ELSEWHERE = """import fcntl, os, runpy, sys, types
-fcntl.flock = lambda *a: None
-os.uname = lambda: types.SimpleNamespace(nodename="other-mac.local")
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
+# The command as a machine with this hardware id and name runs it. The third word is "shares" when it only shares the folder
+# with the machine that ran before: a lock is known only to the machine that took it.
+MACHINE = """import fcntl, os, runpy, sys, types
+uid, name, how, cli = sys.argv[1:5]
+if how == "shares":
+    fcntl.flock = lambda *a: None
+os.uname = lambda: types.SimpleNamespace(nodename=name)
+cmd = runpy.run_path(cli, run_name="cli")["run"].__globals__
+cmd["hardware_id"] = lambda: uid
+sys.exit(cmd["run"](sys.argv[5:]))
 """
 OLD_CLAIM = """# 工作笔记：p
 
@@ -877,10 +883,10 @@ class CommandLine(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr + r.stdout)
         return r.returncode, json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}, r.stderr
 
-    def held_new(self):
+    def held_new(self, cmd=None):
         """A `new` that has reached rectify and waits there."""
         open(self.hold, "w").close()
-        p = subprocess.Popen(self.new(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+        p = subprocess.Popen(cmd or self.new(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
                              preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
         self.addCleanup(lambda: [f.close() for f in (p.stdout, p.stderr)])
         self.addCleanup(p.wait)
@@ -937,7 +943,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "mine.txt", "notes.md", "work"])
 
     def test_a_run_on_another_machine_is_not_cleared_away(self):
-        there = [sys.executable, "-c", ELSEWHERE] + self.new("--as-is")[1:]
+        there = self.on("f00d", "other-mac.local", "--as-is", how="shares")
         p = self.held_new()
         before = self.everything()
         code, said, _ = self.run_(there)
@@ -955,6 +961,53 @@ class CommandLine(unittest.TestCase):
             os.utime(path, (time.time() - 7200,) * 2)
         self.assertEqual(self.run_(there)[0], 0)
 
+    def on(self, uid, name, *more, how=""):
+        return [sys.executable, "-c", MACHINE, uid, name, how] + self.new(*more)[1:]
+
+    def test_a_machine_is_known_again_by_its_id_whatever_its_name(self):
+        for uid, before, after in (("cafe", "MacBook-Pro.local", "dhcp-10-1-2-3.uni.edu"), ("", "localhost", "localhost")):
+            self.killed_new(self.on(uid, before))
+            with open(os.path.join(self.job, "notes.md"), encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual([w in text for w in ("机器 #", "没有可识别的编号", "cafe", "MacBook")], [bool(uid), not uid, False, False])
+            code, said, _ = self.run_(self.on(uid, after, "--as-is"))
+            self.assertEqual((code, "cut off" in said["warnings"][0]), (0, True))
+            shutil.rmtree(self.job)
+
+    def test_what_a_machine_says_of_a_claim_that_may_not_be_its_own(self):
+        cmd = runpy.run_path(CLI, run_name="cli")["run"].__globals__
+        a, b = ("cafe", "mac.local"), ("f00d", "mac.local")   # two machines of one name
+        no_id, renamed, nothing = ("", "mac.local"), ("", "dhcp-7"), ("", "localhost")
+
+        def on(machine):
+            cmd["machines"].cache_clear()
+            cmd["hardware_id"] = lambda: machine[0]
+            return mock.patch.object(os, "uname", lambda: types.SimpleNamespace(nodename=machine[1]))
+        for then, now, why in ((a, a, ""), (a, b, "on another machine"), (a, no_id, "whose machine id cannot be read now"),
+                               (a, nothing, "whose machine id cannot be read now"), (no_id, a, ""), (no_id, no_id, ""),
+                               (no_id, renamed, "before its name changed"), (no_id, ("f00d", "x"), "before its name changed"),
+                               (no_id, nothing, "before its name changed"), (nothing, nothing, ""),
+                               (nothing, a, "this one or another"), (nothing, no_id, "this one or another")):
+            with on(then):
+                claim = "# 工作笔记：p\n\n<!-- %s（2026-01-01 10:00%s）。如果它停在这里没有完成：%s。 -->\n" % (
+                    cmd["PENDING"], cmd["machine_note"](), cmd["LOCKED_THEN"])
+            with on(now):
+                said = cmd["doubt"](claim, 9)
+                self.assertEqual((bool(said), why in said), (bool(why), True), (then, now, said))
+                self.assertIn("no file locks", cmd["doubt"](claim, None))
+                self.assertIn("older version", cmd["doubt"](OLD_CLAIM, 9))
+
+    def test_where_the_id_of_a_machine_is_read(self):
+        cmd = runpy.run_path(CLI, run_name="cli")["run"].__globals__
+        for platform, text, uid in (
+                ("darwin", '  {\n    "IOPlatformSerialNumber" = "C02X"\n    "IOPlatformUUID" = "564D9A5F-0000-1111-2222-333344445555"\n  }',
+                 "564D9A5F-0000-1111-2222-333344445555"), ("darwin", "", ""),        # none in time
+                ("linux", "0123456789abcdef0123456789abcdef\n", "0123456789abcdef0123456789abcdef"),
+                ("linux", "uninitialized\n", ""), ("linux", "", "")):
+            cmd["probe"], cmd["read_text"] = lambda *a, **k: (0, text, ""), lambda path: text
+            with mock.patch.object(sys, "platform", platform):
+                self.assertEqual(cmd["hardware_id"](), uid)
+
     def test_an_old_claim_is_respected_until_it_is_idle(self):
         hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
         os.makedirs(os.path.join(hidden, "work"))
@@ -971,9 +1024,9 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes-unfinished.md", "notes.md", "work"])
 
-    def killed_new(self):
+    def killed_new(self, cmd=None):
         """The job as a `new` leaves it that is killed outright while rectify runs."""
-        p = self.held_new()
+        p = self.held_new(cmd)
         p.kill()
         p.wait()
         os.remove(self.hold)
@@ -1019,13 +1072,62 @@ class CommandLine(unittest.TestCase):
             code, said, _ = self.run_(self.new("--as-is", *more))
             self.assertEqual((code, "no record of work/picture.png. Nothing was changed" in said["error"]), (2, True))
             self.assertEqual(self.everything(), before)
-        with open(notes, encoding="utf-8") as f:           # the way to keep it that the message gives
-            text = [ln for ln in f if not ln.startswith("<!-- living-picture new")]
-        with open(notes, "w", encoding="utf-8") as f:
-            f.writelines(text)
-        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        self.assertIn("without --reprepare", said["error"])
+        # the way to a complete job that the message gives, to the letter
+        os.rename(os.path.join(self.job, "work", "picture.png"), os.path.join(self.d, "mine.png"))
+        again = [sys.executable, CLI, "new", self.pic, "--job", self.job]
+        code, said, _ = self.run_(again)
+        self.assertEqual((code, said["watermark"]["search"], said["rectify"]["run"]), (0, "none found", "nothing to correct"))
         with open(notes, encoding="utf-8") as f:
+            text = f.read()
+        for heading in ("画意", "资产处理", "工作尺寸", "交付说明"):
+            self.assertRegex(text, r"(?m)^## .*%s" % heading)
+        with open(os.path.join(self.job, "notes-unfinished.md"), encoding="utf-8") as f:
             self.assertIn("my reading of the picture\n", f.read())
+        shutil.copyfile(self.pic, os.path.join(self.job, "clean.png"))
+        code, said, _ = self.run_(again + ["--reprepare"])
+        self.assertEqual((code, said["prepared_from"]), (0, os.path.join(self.job, "clean.png")))
+
+    def test_files_from_before_a_killed_new_are_not_work_done_since(self):
+        mine = {"package.json": "{}", "out/x/index.html": "x", "garden.json": "[]", "work/mine -->.txt": "m", "work/layers/a.png": "a"}
+        for n, text in mine.items():
+            os.makedirs(os.path.dirname(os.path.join(self.job, n)), exist_ok=True)
+            with open(os.path.join(self.job, n), "w") as f:
+                f.write(text)
+        self.killed_new()
+        open(os.path.join(self.job, "out", ".DS_Store"), "w").close()
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        for n, text in mine.items():
+            with open(os.path.join(self.job, n)) as f:
+                self.assertEqual(f.read(), text)
+        self.assertEqual(sorted(n for n in os.listdir(self.job) if "notes" in n or n.startswith(".")), ["notes.md"])
+        os.remove(os.path.join(self.job, "notes.md"))         # and once more, with changes after the kill
+        for n in ("look.jpg", "work/picture.png"):
+            os.remove(os.path.join(self.job, n))
+        self.killed_new()
+        for n in ("out/x/index.html", "plan.json"):
+            with open(os.path.join(self.job, n), "a") as f:
+                f.write("more")
+        before = self.everything()
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "no record of plan.json, out (changed since). Nothing" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+
+    def test_a_claim_cut_short_makes_every_file_count(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "package.json"), "w") as f:
+            f.write("{}")
+        self.killed_new()
+        with open(os.path.join(self.job, "notes.md"), encoding="utf-8") as f:
+            text = f.read()
+        for cut in (text[:text.index("{") + 5], text[:text.rindex("<!--")]):
+            with open(os.path.join(self.job, "notes.md"), "w", encoding="utf-8") as f:
+                f.write(cut)
+            before = self.everything()
+            code, said, _ = self.run_(self.new("--as-is"))
+            self.assertEqual((code, "left no list" in said["error"], "no record of package.json. Nothing" in said["error"]),
+                             (2, True, True))
+            self.assertEqual(self.everything(), before)
 
     def test_a_refusal_leaves_the_leftovers_of_a_finished_job_too(self):
         self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
