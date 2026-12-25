@@ -124,7 +124,8 @@ if (A.encoder && !['auto', 'ffmpeg', 'avfoundation'].includes(A.encoder)) giveUp
 function number(k, def, ok, what) {
   if (A[k] === undefined) return def;
   const v = Number(A[k]);
-  if (!Number.isFinite(v) || !ok(v)) giveUp('--' + k + ' must be ' + what + ', not ' + A[k]);
+  const near = Math.round(v);         // for 29.97 the whole number meant is 30
+  if (!Number.isFinite(v) || !ok(v)) giveUp('--' + k + ' must be ' + what + ', not ' + A[k] + (near !== v && ok(near) ? ': use ' + near : ''));
   return v;
 }
 // "1,2;3,4" as rows of min to max numbers each

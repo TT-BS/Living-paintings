@@ -1015,7 +1015,7 @@ class CommandLine(unittest.TestCase):
         open(page, "w").close()
         out = os.path.join(self.d, "frames")
         for args, word in ((["--tmies", "0"], "--times"), (["--width", "abc"], "--width"), (["--times"], "needs a value"),
-                           (["--pointer", "orbti:1-3"], "--pointer"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
+                           (["--pointer", "orbti:1-3"], "--pointer"), (["--fps", "29.97"], "use 30"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
             code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", out] + args)
             self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
             self.assertIn(word, o["error"])
