@@ -28,6 +28,8 @@ jobs:
           cat runtime/src/*.js > "$RUNNER_TEMP/runtime.js"
           node --check "$RUNNER_TEMP/runtime.js"
           node --check scripts/capture.mjs
+      # capture exits 1 when the video it was asked for cannot be encoded
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
       - name: Example end to end (prepare, cut, bundle, capture)
         env:
           CHROME_PATH: /usr/bin/google-chrome
