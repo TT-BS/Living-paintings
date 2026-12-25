@@ -140,7 +140,7 @@ LP.mount = function (target, scene, opts) {
   // its border and its shadow. So its paint is moved out of its own box instead of hiding the element.
   function showMotion() { canvas.style.opacity = canvas !== el && look.opacity || '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
   // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and the like follow.
-  var look = getComputedStyle(fallback), fit = 'fill', laid = '';
+  var look = getComputedStyle(fallback), fit = 'fill', laid = '', worn = '';
   // The image's place in p, which something of ours is positioned in. The image's own offsetParent can be a table cell on the way there.
   function placeIn(p) {
     var x = 0, y = 0;
@@ -155,7 +155,8 @@ LP.mount = function (target, scene, opts) {
     if (!p || !w || !h) return;
     if (away && c.opacity !== look.opacity) c.opacity = look.opacity;
     var at = placeIn(p), x = at[0], y = at[1], followed = LP.FOLLOWED.map(function (k) { return look[k]; });
-    var key = [x, y, w, h, p.clientWidth, p.clientHeight, fallback.naturalWidth, fallback.naturalHeight, window.innerWidth, look.objectFit, look.borderTopLeftRadius, look.position, look.zIndex, look.transformOrigin].concat(followed).join();
+    if (followed.join() !== worn) { worn = followed.join(); LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; }); }      // each frame, while something eases
+    var key = [x, y, w, h, p.clientWidth, p.clientHeight, fallback.naturalWidth, fallback.naturalHeight, window.innerWidth, look.objectFit, look.borderTopLeftRadius, look.position, look.zIndex, look.transformOrigin].join();
     if (key === laid) return;
     laid = key;
     var px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
@@ -180,12 +181,11 @@ LP.mount = function (target, scene, opts) {
         var v = r[i] || r[0]; return Math.max(0, (/%$/.test(v) ? parseFloat(v) / 100 * full[i] : parseFloat(v) || 0) - k[i + 1]) + 'px';
       }).join(' ');
     });
-    LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; });
     var o = look.transformOrigin.split(' '); c.transformOrigin = parseFloat(o[0]) - l + 'px ' + (parseFloat(o[1]) - t) + 'px';
     // a z-index counts for positioned elements and for the items of a flex box or grid; the button stays above
     var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto';
     // text laid over the image without being positioned (both in one grid cell, a negative margin) would be under anything positioned: go below it
-    if (z === 'auto' && look.position === 'static' && fallback.parentNode === el && bare() && over().some(function (e) { return getComputedStyle(e).position === 'static'; })) {
+    if (z === 'auto' && look.position === 'static' && look.cssFloat === 'none' && fallback.parentNode === el && bare() && over().some(function (e) { return getComputedStyle(e).position === 'static'; })) {
       z = '-1'; if (!ownsLayer) { ownsLayer = true; el.style.isolation = 'isolate'; }
     }
     c.zIndex = z;
