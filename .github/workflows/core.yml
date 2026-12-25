@@ -19,6 +19,10 @@ jobs:
       - run: python -m pip install numpy scipy pillow
       - name: Unit tests
         run: python -m unittest discover -s tests/core -v
+      - name: Player in a page
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: node tests/player/test_player.mjs
       - name: Player sources parse
         run: |
           cat runtime/src/*.js > "$RUNNER_TEMP/runtime.js"

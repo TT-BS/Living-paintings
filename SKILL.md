@@ -115,7 +115,7 @@ compatibility: Needs Python 3.9+ with numpy, scipy and Pillow for the picture to
 - `scripts/capture.mjs`：从打包好的页面取帧和短视频（有 ffmpeg 用它，没有就用 AVFoundation）
 - `scripts/lp/`：切层、补底、打包等工具代码；`tools.py` 是测量与检查；`watermark.py` 去平台水印；`photo.py` 拉正拍摄的作品照片；`apple.py` 调用 Mac 自带的 Vision
 - `tests/core/`：切层、补底、去水印、打包的快速测试（`python3 -m unittest discover -s tests/core`，几秒）
-- `tests/player/`：播放器在网页里的行为：嵌入、失败回退、离屏、多幅、触摸、打印（`node tests/player/test_player.mjs`，需 Node 22 和 Chrome，半分钟内）
+- `tests/player/`：播放器在网页里的行为：嵌入、失败回退、离屏、多幅、触摸、打印（`node tests/player/test_player.mjs`，需 Node 22 和 Chrome，十秒左右）
 - `tests/photo/`：拍摄校正的独立基准（模拟手机照片与真值，`make_photos.py` 生成，`bench.py` 打分）
 - `scripts/macos/`：按需编译的 Swift 小工具（Vision 识别、ImageIO 读图、AVFoundation 出视频），缓存在 `~/Library/Caches/living-picture`
 - `scripts/codex_bridge.py`：可选的 Codex 独立复审与补底指引；不带 `--consent-upload` 什么都不发送
