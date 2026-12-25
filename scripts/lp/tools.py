@@ -30,7 +30,11 @@ def _box(rgb, box):
     if not box:
         return 0, 0, W, H
     x0, y0, x1, y1 = [int(round(v)) for v in box]
-    return max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    if x1 <= x0 or y1 <= y0:               # an empty answer would read as "nothing passes here"
+        raise ValueError("the box %s holds nothing of the picture, which is %dx%d px (left top right bottom)"
+                         % (" ".join("%g" % v for v in box), W, H))
+    return x0, y0, x1, y1
 
 
 def _trace(mask):
@@ -166,6 +170,8 @@ def palette(image, points=None, box=None, poly=None, k=6):
         cols = []
         for x, y in points:
             x, y = int(round(x)), int(round(y))
+            if not (0 <= x <= W and 0 <= y <= H):
+                raise ValueError("the point %d,%d lies outside the picture, which is %dx%d px" % (x, y, W, H))
             p = rgb[max(0, y - 1):y + 2, max(0, x - 1):x + 2].reshape(-1, 3).mean(0)
             cols.append([int(round(v * 255)) for v in p])
         return {"colours": cols, "note": "3x3 means at the points, in order"}
@@ -211,7 +217,9 @@ def _over(dst, rgba, x, y, blend):
 
 def inspect(work, layer_id, out, grounds=("#3fa0a0", "#f0ede8", "#2b2b2f"), pieces=False, box=None, zoom=None):
     from scipy import ndimage as ndi
-    with open(os.path.join(work, "layers.json")) as f:
+    if not os.path.isfile(os.path.join(work, "layers.json")):
+        raise SystemExit("inspect: %s holds no cut (no layers.json): name the folder that `cut` wrote, normally JOB/work" % work)
+    with open(os.path.join(work, "layers.json"), encoding="utf-8") as f:
         man = json.load(f)
     order = [l["id"] for l in man["layers"]]                 # back to front
     if layer_id not in order:
@@ -231,6 +239,8 @@ def inspect(work, layer_id, out, grounds=("#3fa0a0", "#f0ede8", "#2b2b2f"), piec
         pad = int(max(16, 0.12 * max(lw, lh)))
         x0, y0, x1, y1 = box or [lx - pad, ly - pad, lx + lw + pad, ly + lh + pad]
         x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(W, int(x1)), min(H, int(y1))
+        if x1 <= x0 or y1 <= y0:
+            raise SystemExit("inspect: the box holds nothing of the picture, which is %dx%d px (left top right bottom)" % (W, H))
         panels = [picture[y0:y1, x0:x1]]
         for g in gcols:
             canvas = np.ones((H, W, 3), np.float32) * g

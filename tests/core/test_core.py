@@ -3,10 +3,15 @@
 They pin the promises the speed work relies on: the cropped morphology equals the full-frame
 transform, and the patch fill is deterministic and matches a plain reference of its distance.
 """
+import fcntl
 import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -234,6 +239,104 @@ class SceneCheck(unittest.TestCase):
         self.assertEqual(len(self._check(scene)), 6)
         # a hook may define the channel and read the key itself
         self.assertEqual(len(self._check(scene, "world.ch.add('tlt', {}); layer.def.opacty")), 4)
+
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+CLI = os.path.join(ROOT, "bin", "living-picture")
+# A Python for the tools that stays at `rectify` for as long as the file HOLD is there, with a program of its own under it.
+SLOW = """#!/bin/sh
+if [ "$2" = rectify ] && [ -e "$HOLD" ]; then : > "$HOLD.busy"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi
+exec "$REAL_PYTHON" "$@"
+"""
+OLD_CLAIM = """# 工作笔记：p
+
+<!-- living-picture new 正在准备这个工作目录（2026-01-01 10:00）。如果它停在这里没有完成：确认没有别的运行在用这个目录，删掉本文件再运行一次。 -->
+
+## 原图身份
+- 原图：/tmp/p.png
+- sha256：%s
+""" % ("0" * 64)
+
+
+class CommandLine(unittest.TestCase):
+    """bin/living-picture and picture.py as a person meets them: odd names, bad files, a run that is stopped."""
+
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="lp 测试 'q' [a] "))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.hold, slow = os.path.join(self.d, "hold"), os.path.join(self.d, "slow-python")
+        with open(slow, "w") as f:
+            f.write(SLOW)
+        os.chmod(slow, 0o755)
+        self.env = dict(os.environ, HOME=self.d, HOLD=self.hold, REAL_PYTHON=sys.executable, LIVING_PICTURE_PYTHON=slow,
+                        OMP_NUM_THREADS="1")
+        self.pic = os.path.join(self.d, "我的 画.png")
+        Image.fromarray(np.random.default_rng(1).integers(0, 255, (24, 32, 3), np.uint8)).save(self.pic)
+        self.job = os.path.join(self.d, "job")
+
+    def new(self, *more):
+        return [sys.executable, CLI, "new", self.pic, "--job", self.job, "--keep-watermark"] + list(more)
+
+    def run_(self, cmd, **env):
+        r = subprocess.run(cmd, capture_output=True, text=True, env=dict(self.env, **env), timeout=60)
+        self.assertNotIn("Traceback", r.stderr + r.stdout)
+        return r.returncode, json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}, r.stderr
+
+    def held_new(self):
+        """A `new` that has reached rectify and waits there."""
+        open(self.hold, "w").close()
+        p = subprocess.Popen(self.new(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+                             preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+        self.addCleanup(lambda: [f.close() for f in (p.stdout, p.stderr)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(lambda: os.path.exists(self.hold) and os.remove(self.hold))
+        end = time.time() + 30
+        while not os.path.exists(self.hold + ".busy") and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(self.hold + ".busy"))
+        os.remove(self.hold + ".busy")
+        return p
+
+    def free(self):
+        """Whether no process holds the job folder any more."""
+        fd = os.open(self.job, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def test_picture_tools_refuse_in_json(self):
+        tool = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")]
+        out = os.path.join(self.d, "o.jpg")
+        with open(os.path.join(self.d, "plan.json"), "w") as f:
+            f.write("{}")
+        for args, word in ((["look", self.pic, "--boxx", "1"], "--box"), (["look", self.pic, "--out", out, "--points", "1,2"], "--points"),
+                           (["look", self.pic, "--out", out, "--box", "90", "90", "99", "99"], "32x24"),
+                           (["prepare", self.pic, "--out", out, "--max", "-5"], "at least 0"),
+                           (["measure", self.pic, "--near", "red"], "r,g,b"), (["palette", self.pic, "--points", "[[99,99]]"], "outside"),
+                           (["cut", os.path.join(self.d, "plan.json")], '"image"'), (["prepare", self.pic, "--out", self.pic], "in the way")):
+            code, o, _ = self.run_(tool + args)
+            self.assertEqual(code, 2, args)
+            self.assertIn(word, o["error"])
+            self.assertFalse(os.path.exists(out))
+
+    def test_a_write_that_fails_leaves_the_old_file(self):
+        import picture
+        path = os.path.join(self.d, "keep.png")
+        with open(path, "w") as f:
+            f.write("old")
+        with self.assertRaises(OSError):
+            with picture._whole(path) as (tmp,):
+                with open(tmp, "w") as f:
+                    f.write("half")
+                raise OSError(28, "No space left on device")
+        with open(path) as f:
+            self.assertEqual(f.read(), "old")
+        self.assertFalse([n for n in os.listdir(self.d) if n.endswith("-keep.png")])
 
 
 if __name__ == "__main__":
