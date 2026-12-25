@@ -943,6 +943,13 @@ class CommandLine(unittest.TestCase):
             self.assertIn(word, o["error"])
             self.assertFalse(os.path.exists(out))
 
+    def test_a_redirected_error_is_still_seen_once(self):
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "picture.py"), "look", self.pic, "--grod", "5"]
+        code, said, err = self.run_(cmd)
+        self.assertEqual((code, err), (2, said["error"] + "\n"))
+        merged = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=self.env).stdout
+        self.assertEqual(json.loads(merged), said)
+
     def test_only_a_picture_that_did_not_decode_is_called_damaged(self):
         import picture
         heic, cut = os.path.join(self.d, "photo.heic"), os.path.join(self.d, "cut.png")

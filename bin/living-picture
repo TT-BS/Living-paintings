@@ -618,9 +618,10 @@ def run_step(args, lock=None, live=False):
     Swift helpers, sips). It holds the job's lock too: should this process be killed outright, the job stays taken until
     the tool has ended as well."""
     limit, start, told = 60 * step_minutes(), time.monotonic(), 60
+    env = dict(ENV, LIVING_PICTURE_WITHIN="new")  # what goes wrong is said once, by this command
     try:
         p = subprocess.Popen([tools_python()[0], PICTURE] + args, stdout=subprocess.PIPE,
-                             stderr=None if live else subprocess.PIPE, encoding="utf-8", errors="replace", env=ENV,
+                             stderr=None if live else subprocess.PIPE, encoding="utf-8", errors="replace", env=env,
                              start_new_session=True,
                              pass_fds=() if lock is None else (lock,))
     except OSError as e:

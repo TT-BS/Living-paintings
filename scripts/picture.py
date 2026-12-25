@@ -19,7 +19,8 @@
 
 Run any command with --help. Needs Python 3.9+, numpy, scipy, Pillow.
 Each prints one JSON object. When it cannot do the job that object is {"error": "..."}, one line saying what is wrong
-and what to do, and the exit code is not 0. LIVING_PICTURE_DEBUG=1 shows the Python traceback instead.
+and what to do, and the exit code is not 0; with stdout redirected the line is on stderr too. LIVING_PICTURE_DEBUG=1
+shows the Python traceback instead.
 """
 import argparse
 import contextlib
@@ -37,7 +38,21 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False)
 
 
+def _tell(msg):
+    """The line on stderr as well when stdout goes somewhere else (> x.json), or a person at a terminal sees nothing.
+    Not when both are one stream (2>&1): whoever reads that wants the JSON alone. Nor in a step of `living-picture new`,
+    which says the line itself."""
+    try:
+        if not (sys.stdout.isatty() or os.environ.get("LIVING_PICTURE_WITHIN") or
+                os.path.samestat(os.fstat(sys.stdout.fileno()), os.fstat(sys.stderr.fileno()))):
+            sys.stderr.write((msg if msg.startswith("picture.py") else "picture.py: " + msg) + "\n")
+            sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):      # a stream that is closed, or no file at all
+        pass
+
+
 def _fail(msg, code=2):
+    _tell(msg)
     print(_j({"error": msg}))
     sys.exit(code)
 
@@ -308,6 +323,7 @@ def cmd_vision(a):
                               langs=a.langs.split(",") if a.langs else None, plan_dir=a.plan_dir, force=a.force,
                               log=lambda m: sys.stderr.write(m + "\n"))))
     except apple.Unavailable as e:      # not a Mac, no Swift compiler, no writable cache: say so, the rest still works
+        _tell(str(e))
         print(_j({"error": str(e), "available": False}))
         sys.exit(3)
     except RuntimeError as e:           # an --out in use, or what the helper said
