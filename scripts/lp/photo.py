@@ -7,10 +7,11 @@ finds the painting in the photo and undoes only what the photo did to it:
   boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges at two scales,
                convex quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to
                sub-pixel edge points along each side, following a gentle lens bow. Of the credible ones the outermost
-               whose edges end at its corners is the object; a sheet that runs out of the photo is reported, not
-               cropped to its painted area. A frame, and a mat inside it, is a band of material that goes all round
-               and ends at a straight edge; with --frame auto the painted surface inside is kept. A light, near-neutral
-               band at the outer edge is the sheet's own paper margin and stays, as part of the work.
+               whose edges end at its corners is the object; several works hung in line are taken apart, and a sheet
+               that runs out of the photo is reported, not cropped to its painted area. A frame, and a mat inside it,
+               is a band of material that goes all round and ends at a straight edge; with --frame auto the painted
+               surface inside is kept. A light, near-neutral band at the outer edge is the sheet's own paper margin and
+               stays, as part of the work.
   lens         one radial coefficient, kept only when it clearly straightens the sides.
   perspective  the rectangle's real proportions from the camera's 35 mm-equivalent focal length (EXIF), else the
                focal length its two vanishing points give, else a phone's 26 mm (Zhang & He's whiteboard method);
@@ -1765,6 +1766,53 @@ def _continues(small, q):
     return out
 
 
+def _holes(sd):
+    """Stretches of a side where its edge is not found, as fractions of its length from its start: at least 2% of
+    the side and three times the spacing of the places looked at."""
+    t = sd.get("tpos")
+    if t is None or len(t) < 8:
+        return []
+    gap = np.diff(t)
+    return [(float(t[i]), float(t[i + 1])) for i in np.where(gap > max(0.02, 3 * float(np.median(gap))))[0]]
+
+
+def _works(rgb, find, win, judge, depth=0):
+    """The separate works that one find spans, as they hang (from the left or the top), each refined and judged; []
+    when it is one work.
+
+    Works hung side by side at one height: their top edges are one line and their bottom edges another, so the quad
+    round all of them holds on four sides and is the outermost. Its top and bottom then have a hole at the same place
+    (the wall between two works), and from hole to hole run the two sides that face each other. A thumb on each side
+    of a held sheet makes such holes too, but no edge runs between them."""
+    q, sides = find["quad"], find["ref"]["sides"]
+    for i in (0, 1):                # holes in top and bottom, then in right and left
+        facing = [(a1, b1, a2, b2) for a1, b1 in _holes(sides[i]) for a2, b2 in _holes(sides[i + 2])
+                  if min(b1, 1 - a2) - max(a1, 1 - b2) > 0.5 * min(b1 - a1, b2 - a2)]
+        for a1, b1, a2, b2 in sorted(facing, key=lambda v: v[0] - v[1])[:3]:       # the widest first
+            j = (i + 1) % 4
+            go, back = q[j] - q[i], q[(i + 3) % 4] - q[i + 2]          # along the side, and along the one facing it
+            p1, p2, p3, p4 = q[i] + a1 * go, q[i] + b1 * go, q[i + 2] + a2 * back, q[i + 2] + b2 * back
+            # each part's corners, and which of its sides is the new one, facing the other part
+            parts = (([q[0], p1, p4, q[3]], 1), ([p2, q[1], q[2], p3], 3)) if i == 0 else \
+                (([q[0], q[1], p1, p4], 2), ([p3, p2, q[2], q[3]], 0))
+            found = []
+            for corners, new in parts:
+                ref = _refine(rgb, np.array(corners), win)
+                part = {"quad": ref["quad"], "ref": ref, "source": find["source"]}
+                judge(part)
+                # its edges hold (even if it is too small to be taken for a work itself), and the side that faces
+                # the other part is as clean a line as its other three: where a band of a painting has the colour
+                # of the wall, the sides have holes too, but the band's border is a painted one
+                if ref["support"] >= 0.5 and all(v is True for v in ref["corners"]):
+                    off = [sd["resid"] for sd in ref["sides"]]
+                    if off[new] <= max(0.4, 2.5 * float(np.median(off[:new] + off[new + 1:]))):
+                        found.append(part)
+            if len(found) == 2:
+                return [w for part in found
+                        for w in ((_works(rgb, part, win, judge, depth + 1) if depth < 2 else []) or [part])]
+    return []
+
+
 def _cut_off(best, cands, small, sc):
     """When best is only the inside of something that the photo cuts off: (that candidate, the names of the sides it
     runs out of the photo on, whether the band between the two is paper), else None.
@@ -1890,6 +1938,19 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
             pool = [c for c in pool if c["reach"] >= 0.6]
         best = max(pool, key=lambda c: c["area"])
         rest = [c for c in cands if c is not best]
+        works = _works(rgb, best, win, judge)
+        if works:
+            # the largest is taken when it is clearly the largest (on the wall: in the photo the nearer one looks
+            # larger); otherwise nothing can tell which one is meant
+            wall = _hom(best["quad"], [[0, 0], [1, 0], [1, 1], [0, 1]])
+            size = [_area(_apply(wall, c["quad"])) for c in works]
+            most = int(np.argmax(size))
+            clear = works[most]["conf"] >= MIN_CONF and size[most] >= 1.4 * sorted(size)[-2]
+            if clear:
+                works.insert(0, works.pop(most))
+            works[0]["beside" if clear else "several"] = len(works)
+            rest = [c for c in rest if all(np.abs(c["quad"] - w["quad"]).max() >= 0.003 * diag for w in works)]
+            return works + [best] + rest, note          # with the find itself, should it be one work after all
         cands = [best] + rest
         cut = _cut_off(best, rest, small, sc)
         if cut and cut[2]:
@@ -2079,13 +2140,14 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if vis_note:
         rep["vision"] = vis_note
     lead = cands[0] if cands else {"conf": 0.0}
-    cut = lead.get("cut_off")          # found, but not to be cropped to
-    best = lead if lead["conf"] >= MIN_CONF else None
+    several, cut = lead.get("several"), lead.get("cut_off")       # found, but not to be cropped to by itself
+    works = several or lead.get("beside") or 0
+    best = lead if lead["conf"] >= MIN_CONF and not several else None
     flat = False
-    if (best or cut) and lead["source"] != "given" and not cam["camera_photo"] and _square_on(lead["quad"]):
-        flat, best, cut = True, None, None
+    if (best or several or cut) and lead["source"] != "given" and not cam["camera_photo"] and _square_on(lead["quad"]):
+        flat, best, several, cut = True, None, None, None
     rep["alternatives"] = [{"corners": [[_r(x, 1), _r(y, 1)] for x, y in c["quad"]], "source": c["source"],
-                            "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):4]]
+                            "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):max(4, works + 1)]]
     found = best
     whole = best is None or (best["source"] != "given" and
                              np.abs(best["quad"] - full).max() <= max(3.0, 0.006 * min(W, H)))
@@ -2133,7 +2195,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
         if cam["camera_photo"]:
             unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
-        if unsure or cut:
+        if unsure or several or cut:
             evid, kind = None, "none"
 
     # ---- 4. lens
@@ -2154,6 +2216,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if best["source"] is not None:
         rep["quad"] = {"corners": [[_r(x, 1), _r(y, 1)] for x, y in art_photo], "source": best["source"],
                        "confidence": _r(best["conf"])}
+        if best.get("beside"):
+            warn("%d works are in the photo side by side (or one work with a band of the wall's colour across it); "
+                 "the largest was taken. If another is meant, or they are one work, pass its corners as --corners: "
+                 "alternatives lists the others, then the outline round them all" % best["beside"])
         if best.get("frame_cut"):
             warn("the frame or mat round the work is cut off by the photo at the %s; the picture inside it was taken. "
                  "If that is only a part of the work, reshoot with all of it in view" % " and ".join(best["frame_cut"]))
@@ -2161,7 +2227,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             warn("the %s edge of the work is not visible in the photo (glare, shadow or a background as light as "
                  "the paper); Apple Vision placed it. Check that side on the review sheet, or reshoot against a "
                  "darker background" % best["blind_side"])
-    elif cands:
+    elif cands and not several:
         rep["quad"]["confidence"] = _r(cands[0]["conf"])
 
     # ---- 5. proportions and output size
@@ -2264,7 +2330,13 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                            "--corners to crop it anyway")
         if whole and found is None:
             hint = ""
-            if cut:
+            if several:
+                hint = (" %d works are in the photo side by side (the first %d alternatives): pass the corners of the "
+                        "one you want." % (several, several))
+                warn("%d works are in the photo side by side and nothing tells which one is meant, so nothing was "
+                     "corrected: pass the corners of the one you want as --corners (the first %d alternatives; if they "
+                     "are one work, the one after them), or photograph it alone" % (several, several))
+            elif cut:
                 hint = (" The work seems to be cut off by the photo: alternatives[0] is what shows of it, "
                         "alternatives[1] the rectangle inside it.")
                 warn("the work seems to be cut off by the photo: its edges run on to the border of the photo past "
@@ -2278,7 +2350,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                 warn("the work's boundary was found only faintly, so nothing was corrected; check the first of the "
                      "alternatives and pass it as --corners if it fits")
             # a flat picture's painted lines are no hint
-            for c in (cands[:3] if cam["camera_photo"] and not (unsure or cut) else []):
+            for c in (cands[:3] if cam["camera_photo"] and not (unsure or several or cut) else []):
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
                 out_ = (q_[:, 0] < 2) | (q_[:, 0] > W - 2) | (q_[:, 1] < 2) | (q_[:, 1] > H - 2)

@@ -290,6 +290,39 @@ class PhotoBoundary(unittest.TestCase):
         self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
         self.assertQuad(best["quad"], inside)
 
+    LEFT = [[90, 180], [380, 170], [385, 420], [95, 430]]
+    RIGHT = [[430, 168], [720, 158], [725, 408], [435, 418]]         # its top and bottom in line with LEFT's
+
+    def test_two_works_side_by_side(self):
+        rgb = self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (self.RIGHT, (0.2, 0.3, 0.5)))
+        found = self.find(rgb)
+        self.assertEqual(found[0]["several"], 2)
+        left, right = sorted((c["quad"] for c in found[:2]), key=lambda q: q[0, 0])
+        self.assertQuad(left, self.LEFT)
+        self.assertQuad(right, self.RIGHT)
+        with tempfile.TemporaryDirectory() as tmp:          # nothing is cropped or recoloured, and it says why
+            path = os.path.join(tmp, "two.png")
+            Image.fromarray(rgb).save(path)
+            code, rep = photo.rectify(path, os.path.join(tmp, "out.png"))
+            self.assertEqual((code, rep["changed"], rep["quad"]["corners"]), (4, False, None))
+            self.assertEqual(os.listdir(tmp), ["two.png"])
+        self.assertIn("side by side", " ".join(rep["warnings"]))
+        self.assertGreaterEqual(len(rep["alternatives"]), 3)        # the two, then both as one
+
+    def test_the_clearly_larger_of_two_works(self):
+        small = [[430, 168], [560, 163.5], [565, 413.5], [435, 418]]
+        found = self.find(self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (small, (0.2, 0.3, 0.5))))
+        self.assertEqual(found[0]["beside"], 2)
+        self.assertQuad(found[0]["quad"], self.LEFT)
+
+    def test_thumbs_on_a_sheet_do_not_split_it(self):
+        skin = (0.8, 0.6, 0.5)
+        best = self.find(self.scene(0.35, (self.SHEET, 0.85), ([[100, 270], [190, 275], [188, 330], [98, 325]], skin),
+                                    ([[610, 290], [700, 295], [698, 350], [608, 345]], skin)))[0]
+        self.assertNotIn("several", best)
+        self.assertNotIn("beside", best)
+        self.assertQuad(best["quad"], self.SHEET)
+
     def test_a_vision_quad_near_the_truth_is_taken(self):
         rgb = self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1)
         for off in (0.0, 4.0):
