@@ -575,7 +575,8 @@ def _supports(lines, edges, ang, shape, reach=1, k=0.0):
 def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
     """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px). With a
     lens bend k the sides are sought as that lens bows them; the corners returned are where they are in the photo.
-    coarse is _edge_maps(small, COARSE) when the caller has it."""
+    coarse is _edge_maps(small, COARSE) when the caller has it; a quad is marked coarse when one of its sides is a
+    line that only that look found."""
     h, w = small.shape[:2]
     lines = _hough(edges, ang, mag, t, k=k)
     # A second, coarser look for the sides the first cannot see: against rough plaster, canvas weave or noise a
@@ -583,6 +584,7 @@ def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
     # place at all; over a wider scale the texture averages out and the smear is one edge. The lines the first
     # look did not find are added, and every line is judged on the edges of either scale, whichever hold it better.
     mag2, ang2, edges2, t2 = coarse or _edge_maps(small, COARSE)
+    fine = len(lines)
     lines += [l for l in _hough(edges2, ang2, mag2, t2, n=30, rim=4 + 2 * COARSE, k=k)
               if not any(abs(math.sin(l[0] - m[0])) < 0.03 and
                          abs(l[1] - (m[1] if math.cos(l[0] - m[0]) > 0 else -m[1])) < 3 for m in lines)]
@@ -692,7 +694,8 @@ def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
             q = _order(Cp[i])
             if any(np.abs(q - o["quad"]).max() < 0.005 * diag for o in out):
                 continue
-            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i])})
+            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i]),
+                        "coarse": bool(max(I[i], J[i], K[i], L[i]) >= fine)})
             added += 1
     return out
 
@@ -1993,12 +1996,14 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     win = 2.0 / sc + 3.0
     vq, note = _vision_quads(photo, (W, H))
     coarse = _edge_maps(small, COARSE)
-    jobs = [(e["quad"] / sc, win) for e in _edge_quads(small, mag, ang, edges, thr, coarse=coarse)]
+    quads = _edge_quads(small, mag, ang, edges, thr, coarse=coarse)
+    jobs = [(e["quad"] / sc, win) for e in quads]
     jobs += [(v["quad"], max(6.0, 0.006 * diag)) for v in vq]
     with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
         refs = list(pool.map(lambda j: _refine(rgb, j[0], j[1]), jobs))
     ne = len(jobs) - len(vq)
-    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges"} for ref in refs[:ne]]
+    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges", "coarse": e.get("coarse", False)}
+             for e, ref in zip(quads, refs)]
     for v, ref in zip(vq, refs[ne:]):
         same = [c for c in cands if np.abs(c["quad"] - ref["quad"]).max() < 0.015 * diag]
         for c in same:
@@ -2054,16 +2059,17 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         k, sb, sa = _lens_fit([sd["pts"] for sd in lead["ref"]["sides"] if sd["support"] >= 0.5], (W / 2.0, H / 2.0),
                               diag / 2.0)
         if abs(k) >= 0.03 and _bent(k, sb, sa, (W, H)):
-            more = [e["quad"] / sc for e in _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)]
+            more = _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)
             seen = [j[0] for j in jobs] + [c["quad"] for c in cands]
             # the outermost is taken in the end, so nothing smaller than the surest is of use
-            more = [q for q in more if _area(q) >= 0.97 * _area(lead["quad"]) and
-                    not any(np.abs(q - s).max() < 0.003 * diag for s in seen)]
+            more = [e for e in more if _area(e["quad"] / sc) >= 0.97 * _area(lead["quad"]) and
+                    not any(np.abs(e["quad"] / sc - s).max() < 0.003 * diag for s in seen)]
             with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
-                refs = list(pool.map(lambda q: _refine(rgb, q, win), more))
-            for ref in refs:
+                refs = list(pool.map(lambda e: _refine(rgb, e["quad"] / sc, win), more))
+            for e, ref in zip(more, refs):
                 if not any(np.abs(ref["quad"] - c["quad"]).max() < 0.002 * diag for c in cands):
-                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges"})
+                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges",
+                                  "coarse": e.get("coarse", False)})
                     judge(cands[-1])
 
     cands.sort(key=lambda c: -c["score"])
@@ -2078,6 +2084,13 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         pool = [c for c in good if c["conf"] >= 0.75 * top]
         if any(c["reach"] >= 0.6 for c in pool):
             pool = [c for c in pool if c["reach"] >= 0.6]
+        # The coarse look is for sides the fine one cannot see. A find that needed it, with every corner within its
+        # reach (three times its scale) of a find the fine look made alone, shows no other side than that one has:
+        # just outside a sharp edge the coarse look takes the place where its cast shadow fades out for an edge
+        # too, and the outermost would then be the sheet with a strip of its shadow.
+        sharp = [c for c in pool if not c.get("coarse")]
+        pool = [c for c in pool if not c.get("coarse") or
+                not any(np.abs(c["quad"] - f["quad"]).max() < 3 * COARSE / sc for f in sharp)]
         best = max(pool, key=lambda c: c["area"])
         rest = [c for c in cands if c is not best]
         works = _works(rgb, best, win, judge)

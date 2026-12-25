@@ -775,6 +775,19 @@ class PhotoBoundary(unittest.TestCase):
         self.assertIn("side by side", " ".join(rep["warnings"]))
         self.assertGreaterEqual(len(rep["alternatives"]), 3)        # the two, then both as one
 
+    def test_where_a_cast_shadow_fades_out_is_not_the_sheets_edge(self):
+        # below and beside a white sheet its shadow fades into the wall: no edge to the fine look, one to the coarse
+        # look, and a find with it would be the outermost
+        pic = np.full((600, 800, 3), 0.72, np.float32)
+        cast = io.poly_mask((600, 800), np.array(self.SHEET, float) + [2, 4]).astype(np.float32)
+        pic *= 1 - 0.15 * ndi.gaussian_filter(cast, 3)[..., None]
+        pic[io.poly_mask((600, 800), np.array(self.SHEET, float))] = 0.96
+        pic[io.poly_mask((600, 800), np.array(self.PAINTED, float))] = self.PAINT
+        rgb = np.clip(ndi.gaussian_filter(pic, (0.8, 0.8, 0)) * 255 + 0.5, 0, 255).astype(np.uint8)
+        best = self.find(rgb)[0]
+        self.assertQuad(best["quad"], self.SHEET, 1.5)                # 4.5 px out on the shadow's sides otherwise
+        self.assertFalse(best["coarse"])
+
     def test_the_clearly_larger_of_two_works(self):
         small = [[430, 168], [560, 163.5], [565, 413.5], [435, 418]]
         found = self.find(self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (small, (0.2, 0.3, 0.5))))
