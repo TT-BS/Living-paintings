@@ -233,8 +233,9 @@ LP.FS = [
   '  gl_FragColor = o;',
   '}'].join('\n');
 
+LP.CONTEXT = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: false, powerPreference: 'low-power' };
 LP.GL = function (canvas) {
-  var opts = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: false, powerPreference: 'low-power' };
+  var opts = LP.CONTEXT;
   var gl = canvas.getContext('webgl', opts) || canvas.getContext('experimental-webgl', opts);
   if (!gl) return null;
   function sh(type, src) {

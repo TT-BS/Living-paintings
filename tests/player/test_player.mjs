@@ -158,6 +158,17 @@ const tests = {
       [a, b, c, d, e].forEach((p) => p.destroy()); $('#tab').style.display = 'none'; out.clean = styles() === was; return out`),
     { round: [false, true], strip: true, slow: 0, tab: 80, cell: 't', clean: true }, 'cut off, scrolled along, canvas height, container height, on top, styles after unmounting'); await t.close();
   },
+  'a badge or a tint before the image stays over the picture, a placeholder and a shadow under it, and a menu reaches out of the card': async () => {
+    const img = '<img style="width:100%;display:block;grid-area:1/1">', badge = '<b style="position:absolute;left:0;top:0">New</b>', cards = {
+      badge: badge + img, inner: `<div style="grid-area:1/1;align-self:start;position:relative">${badge}</div>${img}`, tint: img, grey: `<i style="grid-area:1/1;background:#999"></i>${img}`, both: `<i style="grid-area:1/1;background:#999"></i>${badge}${img}`,
+      space: `<i style="grid-area:1/1"></i>${img}<p style="grid-area:1/1">Title</p>`, slab: badge + img, menu: `${badge}${img}<u style="position:absolute;z-index:9;top:80px;left:60px;height:60px">Menu</u>`, faded: badge + img, odd: badge + img };
+    const css = 'p { margin: 0 } .c { position: relative; display: grid; width: 120px } #tint::before { content: ""; position: absolute; inset: 0 } #slab::after { content: ""; position: absolute; inset: 9px -9px -9px 9px; z-index: -1 } #faded img { opacity: .9 } #odd > :first-child { color: red }';
+    const t = await open(page('<div style="display:flex;flex-wrap:wrap;gap:30px">' + Object.entries(cards).map(([k, c]) => `<div class="c" id="${k}">${c}</div>`).join('') + '</div>', css));
+    equal(await t.run(`var out = {}, ids = ${JSON.stringify(Object.keys(cards))}, ps = ids.map((k) => mount('#' + k)); await until(() => ps.every((p) => p.renders > 1));
+      ps.forEach((p, i) => { var r = p.canvas.getBoundingClientRect(), c = p.canvas.parentNode; p.canvas.style.pointerEvents = 'auto'; out[ids[i]] = [[5, 5], [70, 78], [70, 95]].map(([x, y]) => { var e = document.elementFromPoint(r.x + x, r.y + y); return e === c ? 'card' : e.tagName; }).slice(0, ids[i] === 'menu' ? 3 : 1).concat(c.style.isolation).join(' ').trim(); });
+      ps.forEach((p) => p.destroy()); return [out, [...document.querySelectorAll('.c')].filter((c) => c.getAttribute('style')).length]`),
+    [{ badge: 'B', inner: 'B', tint: 'card isolate', grey: 'CANVAS', both: 'B', space: 'P isolate', slab: 'B', menu: 'B CANVAS U', faded: 'CANVAS', odd: 'B isolate' }, 0], 'what lies on top, and which card had to become a layer; styles left behind'); await t.close();
+  },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
     equal(await t.run(`var d = document.createElement('div'); d.style.width = '240px'; d.innerHTML = '<img style="width:100%;display:block">'; d.firstChild.src = picture;
@@ -199,6 +210,16 @@ const tests = {
       function hide(h) { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); }
       await away(() => hide(true), () => hide(false)); await away(() => scrollTo(0, 3000), () => scrollTo(0, 0)); return out`), [true, true, true, true], 'idle, no jump'); await t.close();
   },
+  'an image the page hides takes canvas and button with it, moving or paused, and both come back with it': async () => {
+    const t = await open(page(art('a') + art('b') + '<div id="c" style="width:120px"><img style="display:none"></div>', '.v #a img { visibility: hidden } .d #a img { display: none !important }'));
+    equal(await t.run(`LivingPicture.lib.WATCH = 40; var p = mount('#a'), q = mount('#b'), c = mount('#c'), out = [], button = document.querySelector('#a button'), hide = (k) => { document.body.className = k; };
+      function there(e) { return e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible'; } function ours() { return [there(p.canvas), there(button)].join(); }
+      await until(() => shows(p) + shows(q) === 'motionmotion' && c.playing); out.push(box(c.canvas).slice(-6));
+      for (var k of ['v', 'd']) { hide(k); await until(() => ours() === 'false,false'); var n = p.renders; await frames(9); out.push(p.playing, p.renders === n, getComputedStyle(p.fallback).objectPosition); hide(''); await until(() => ours() === 'true,true' && shows(p) === 'motion'); out.push(p.world.time < 0.5); }
+      p.pause(); for (k of ['v', 'd']) { hide(k); await until(() => !there(button)); hide(''); await until(() => there(button)); } out.push(shows(p)); p.play();
+      LivingPicture.lib.MAX_LIVE = 2; LivingPicture.lib.REGAIN = 100; hide('v'); await until(() => !p.playing); q.canvas.getContext('webgl').getExtension('WEBGL_lose_context').loseContext(); await until(() => !q.playing); await until(() => q.playing); out.push(p.world.G); hide(''); await until(() => shows(p) === 'motion'); return out`),
+    ['120,80', ...Array(2).fill([false, true, '50% 50%', true]).flat(), 'image', null], 'an image never shown: the canvas fills the container; hidden twice: plays, idle, image, begins anew; paused; hidden, it gives its context to one that lost its own'); await t.close();
+  },
   'many pictures on a page: those in view always play, those scrolled past are not built again': async () => {
     const ids = Array.from({ length: 9 }, (_, i) => 'm' + i), t = await open(page(ids.map((i) => art(i, 'width:240px;margin:0 0 60px')).join('')));
     equal(await t.run(`var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = []; await Promise.all(ps.map((p) => p.ready));
@@ -207,6 +228,16 @@ const tests = {
       LivingPicture.lib.LINGER = 700; var held = ps.map((p) => p.world.G), same = () => ps.every((p, i) => p.world.G === held[i]);
       for (y of [500, 1000, 99999]) { scrollTo(0, y); await reported(); await frames(2); } out.push(same()); scrollTo(0, 800); await until(() => seen().length > 1 && seen().every((p) => shows(p) === 'motion')); out.push(!same());
       return out.concat(ps.filter((p) => p.error).length)`), [...Array(8).fill(true), 0], 'in view, contexts held; none built on the way, then built'); await t.close();
+  },
+  'a strip of many pictures: only those near the screen take a context, and one that loses its own in view gets another, if there is room': async () => {
+    const ids = Array.from({ length: 18 }, (_, i) => 's' + i), t = await open(page('<div id="strip" style="display:flex;width:600px;overflow:auto">' + ids.map((i) => art(i, 'flex:none;width:200px;margin-right:60px')).join('') + '</div>'));
+    equal(await t.run(`var made = 0, get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (k) { if (/webgl/.test(k) && !this.met) { this.met = true; made++; } return get.apply(this, arguments); };
+      LivingPicture.lib.MAX_LIVE = 3; LivingPicture.lib.REGAIN = 200; var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = [], plays = (p) => p.playing && shows(p) === 'motion'; await Promise.all(ps.map((p) => p.ready));
+      out.push(await until(() => ps.slice(0, 3).every(plays)), made); function lose(p) { p.canvas.getContext('webgl').getExtension('WEBGL_lose_context').loseContext(); }
+      var old = ps[0].canvas; lose(ps[0]); await until(() => !ps[0].playing); out.push(shows(ps[0]), await until(() => plays(ps[0])), ps[0].canvas !== old && !old.isConnected);
+      LivingPicture.lib.MAX_LIVE = 2; made = 0; lose(ps[0]); await until(() => !ps[0].playing); await wait(500); out.push(made, shows(ps[0]), plays(ps[1]));
+      ps[1].destroy(); out.push(await until(() => plays(ps[0])), made, ps.filter((p) => p.world.G && !p.disposed).length); return out`),
+    [true, 3, 'image', true, true, 0, 'image', true, true, 1, 2], 'in view, contexts made; lost, back, on a new canvas; no room: none made, still, neighbour plays; the neighbour left: back, one made, one held'); await t.close();
   },
   'mounting and unmounting over and over leaves nothing behind': async () => {
     const t = await open(page(art('keep') + '<div id="slot"><img style="width: 240px;"></div>'));

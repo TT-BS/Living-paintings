@@ -121,7 +121,7 @@ fetch('art/scene.json').then(r => r.json()).then(scene => {
 </script>
 ```
 
-原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。请让服务器对 `.js` 和 `.json` 开启 gzip 或 brotli：播放器脚本约 148 KB，压缩后约 47 KB。图层可以用 `bundle --format lossless` 打包得更小，像素不变。细节见 `references/embedding.md`。
+原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。请让服务器对 `.js` 和 `.json` 开启 gzip 或 brotli：播放器脚本约 155 KB，压缩后约 50 KB。图层可以用 `bundle --format lossless` 打包得更小，像素不变。细节见 `references/embedding.md`。
 
 ### 之后怎么调
 
