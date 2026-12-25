@@ -4,12 +4,16 @@ People photograph a painting on the wall, on a table, in their hands, in its fra
 lamp. The working picture should instead be the painting as a flat scan under neutral light would show it. This module
 finds the painting in the photo and undoes only what the photo did to it:
 
-  boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges, convex
-               quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to sub-pixel
-               edge points along each side, following a gentle lens bow. Of the credible ones the outermost whose edges
-               reach its corners is the object. A frame, and a mat inside it, is a band of material that goes all round
-               and ends at a straight edge; with --frame auto the painted surface inside is kept. A light, near-neutral
-               band at the outer edge is the sheet's own paper margin and stays, as part of the work.
+  boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges at two scales,
+               convex quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to
+               sub-pixel edge points along each side, following a gentle lens bow. Of the credible ones the outermost
+               whose edges end at its corners is the object; of works hung in line the clearly largest is taken (about
+               equal ones stay together, with a warning), and a sheet that runs out of the photo is reported, not
+               cropped to its painted area. A find with a sheet's plain margin still outside some of its sides
+               gives way to the sheet, or to nothing when the sheet's edge does not hold. A frame, and a mat inside
+               it, is a band of material that goes all round and ends at a straight edge; with --frame auto the
+               painted surface inside is kept. A light, near-neutral band at the outer edge is the sheet's own
+               paper margin and stays, as part of the work.
   lens         one radial coefficient, kept only when it clearly straightens the sides.
   perspective  the rectangle's real proportions from the camera's 35 mm-equivalent focal length (EXIF), else the
                focal length its two vanishing points give, else a phone's 26 mm (Zhang & He's whiteboard method);
@@ -17,9 +21,13 @@ finds the painting in the photo and undoes only what the photo did to it:
   light        a smooth illumination field fitted, in the work's own plane, only to neutral, uniform evidence (paper
                margin or mat, else plain wall or table round the work): a robust cubic where the evidence surrounds
                the work, a smoothing spline on what it leaves when that is clearly more than noise; divided out when
-               it clearly exceeds the noise.
+               it clearly exceeds the noise, and never when a hard shadow leaves part of the evidence off it.
   colour       von Kries gains in linear light from the same evidence, only along the warm-cool (Planckian) axis and
                only when the evidence is near-neutral; capped. Never grey-world on the painting itself.
+  witnesses    a margin or mat is believed only as far as plain wall round the work agrees: a gradient the wall does
+               not share is the work's own tones, a cast it does not share the mat's own tint, and a mat is made
+               paper white only beside a light wall. A cast whose removal would push the painting past white
+               is refused: no paint reflects more than all the light.
 
 It never sharpens, never boosts saturation or contrast, never guesses a light or colour without neutral evidence and
 never paints over glare. A flat scan or screenshot of the artwork alone passes through untouched (exit 4). Every
@@ -43,11 +51,16 @@ from scipy import ndimage as ndi
 from . import imgops as io
 
 DETECT = 1000          # longer side (px) of the copy the boundary is searched on
+RUNS_ON = 0.7          # share of the places just past a corner where a side's edge is still found: it runs on
+COARSE = 3.0           # scale (px there) of the second, coarser look for edges that fine texture or a smear hides
+EDGE_MIN = 0.012       # a step in colour (sRGB, 0..1) across a side below this is no edge: nothing to hold on to
 WORK = 1600            # prepare's default cap: blur and size warnings are judged at this working size
 FILM_DIAG = 43.2666    # mm: the 36 x 24 mm frame that 35 mm-equivalent focal lengths refer to (by its diagonal)
 PHONE_F35 = 26.0       # typical main phone camera, used only to estimate the tilt when the file has no focal length
 MIN_CONF = 0.5         # below this the boundary is not trusted: exit 4, the picture stays as it is
 PAPER_WHITE = 0.80     # linear level a white paper or mat reference is mapped to (sRGB 231), never clipped
+PAPER_TINT = 0.5       # paper and mats are white to cream or beige: at most this far (in ln R/G, ln B/G) from the light
+LIGHT_WALL = 0.5       # a wall at least this light (times the mat or margin beside it) may be white itself
 FIELD_MIN = 0.06       # light variation below this (relative range over the work) is left alone
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
@@ -287,6 +300,17 @@ def _inside(q, outer, margin=0.0):
     return True
 
 
+def _rim(w, h):
+    """Width (px) of the strip along the photo's border in which a corner does not count as seen."""
+    return max(4.0, 0.003 * min(w, h))
+
+
+def _off(a, b, p):
+    """Signed distances of the points p from the line through a and b."""
+    e = (b - a) / max(1e-9, float(np.linalg.norm(b - a)))
+    return (np.asarray(p, float) - a) @ np.array([e[1], -e[0]])
+
+
 def _sides(q):
     return [float(np.linalg.norm(q[(i + 1) % 4] - q[i])) for i in range(4)]     # top, right, bottom, left
 
@@ -372,7 +396,19 @@ def _lens_fit(sides, c, R):
     return float(k), _straightness(sides, 0.0, c, R), _straightness(sides, k, c, R)
 
 
+def _bent(k, before, after, size):
+    """Whether the lens bend k that _lens_fit found is real: it straightens the sides clearly (px at working size)."""
+    return before is not None and abs(k) < 0.29 and after < 0.75 * before and \
+        before - after > 0.1 * max(size) / float(WORK)
+
+
 # ---------------------------------------------------------------- edges on the detection copy
+
+def _shrunk(rgb8, size):
+    """The 8-bit RGB picture at another size, Lanczos: a band at a time, since Pillow holds a whole one at 4 bytes a px."""
+    return Image.merge("RGB", [Image.fromarray(np.ascontiguousarray(rgb8[..., ch])).resize(size, Image.LANCZOS)
+                               for ch in range(3)])
+
 
 def _small(rgb8):
     """The detection copy (float, longer side DETECT) of the 8-bit working picture, and its scale."""
@@ -381,8 +417,7 @@ def _small(rgb8):
     if s >= 1.0:
         return rgb8.astype(np.float32) / 255.0, 1.0
     size = (max(1, int(round(W * s))), max(1, int(round(H * s))))
-    im = Image.fromarray(rgb8).resize(size, Image.LANCZOS)
-    return np.asarray(im, np.float32) / 255.0, size[0] / float(W)
+    return np.asarray(_shrunk(rgb8, size), np.float32) / 255.0, size[0] / float(W)
 
 
 def _u8(a, rows=256):
@@ -393,17 +428,19 @@ def _u8(a, rows=256):
     return out
 
 
-def _edge_maps(small):
-    """Colour edge strength (Di Zenzo), its normal direction (0..pi) and thin edges (non-maximum suppressed)."""
+def _edge_maps(small, sigma=1.2):
+    """Colour edge strength (Di Zenzo), its normal direction (0..pi) and thin edges (non-maximum suppressed), at the
+    scale sigma (px). The floor of the threshold is what sensor and JPEG noise leave, which falls with the square of
+    the scale."""
     lab = io.rgb_to_lab(small)
     Jxx = Jyy = Jxy = 0.0
     for ch, wgt in ((lab[..., 0], 1.0), (lab[..., 1], 0.5), (lab[..., 2], 0.5)):
-        g = ndi.gaussian_filter(ch * wgt, 1.2)
+        g = ndi.gaussian_filter(ch * wgt, sigma)
         gx, gy = ndi.sobel(g, 1) / 8.0, ndi.sobel(g, 0) / 8.0
         Jxx, Jyy, Jxy = Jxx + gx * gx, Jyy + gy * gy, Jxy + gx * gy
     mag = np.sqrt(0.5 * (Jxx + Jyy + np.sqrt((Jxx - Jyy) ** 2 + 4 * Jxy * Jxy)))
     ang = (0.5 * np.arctan2(2 * Jxy, Jxx - Jyy)) % np.pi
-    t = max(0.008, 1.5 * float(np.median(mag)))
+    t = max(0.008 * (1.2 / sigma) ** 2, 1.5 * float(np.median(mag)))
     return mag, ang, _thin(mag, ang) & (mag > t), t
 
 
@@ -419,8 +456,19 @@ def _thin(mag, ang):
     return thin
 
 
-def _hough(edges, ang, mag, t, n=60):
-    """Straight lines (normal angle, offset from the centre, votes) from oriented edge pixels."""
+def _span(w, h, k=0.0):
+    """Half the length (px) a line can have across the picture, once the lens bend k is taken out of it."""
+    r = math.hypot(w, h) / 2.0
+    if k:
+        x, y = _undistort(np.array([w / 2.0]), np.array([h / 2.0]), k, (0.0, 0.0), r)
+        r = float(np.hypot(x, y)[0])
+    return int(math.ceil(r)) + 2
+
+
+def _hough(edges, ang, mag, t, n=60, rim=4, k=0.0):
+    """Straight lines (normal angle, offset from the centre, votes) from oriented edge pixels; none within rim px of
+    the photo's border. With a lens bend k (k1 about the centre, radius half the diagonal) the lines are straight in
+    the picture with that bend taken out, bowed in the photo."""
     h, w = edges.shape
     ys, xs = np.nonzero(edges)
     if len(xs) < 50:
@@ -428,20 +476,28 @@ def _hough(edges, ang, mag, t, n=60):
     wt = np.minimum(1.0, mag[ys, xs] / (3 * t))
     th0 = ang[ys, xs]
     X, Y = xs + 0.5 - w / 2.0, ys + 0.5 - h / 2.0
+    if k:
+        X, Y = _undistort(X, Y, k, (0.0, 0.0), math.hypot(w, h) / 2.0)
     step = math.radians(0.5)
     nth = int(round(math.pi / step))
-    D = int(math.ceil(math.hypot(w, h) / 2)) + 2
+    D = _span(w, h, k)
     nr = 2 * D + 1
     acc = np.zeros(nth * nr)
+    cos_, sin_ = np.cos(np.arange(nth) * step), np.sin(np.arange(nth) * step)
     for dk in range(-6, 7):                         # +-3 degrees round each pixel's own direction
         ti = np.round(th0 / step + dk).astype(np.int64) % nth
-        r = X * np.cos(ti * step) + Y * np.sin(ti * step)
+        r = X * cos_[ti] + Y * sin_[ti]
         acc += np.bincount(ti * nr + np.round(r).astype(np.int64) + D, weights=wt * (1 - abs(dk) / 9.0),
                            minlength=nth * nr)
     # a line's votes straddle neighbouring bins: sum them (votes ~ its length in px), then keep local maxima; a
     # frame's mouldings lie 3-5 px apart, so the window is small
-    acc = ndi.uniform_filter(acc.reshape(nth, nr), 3, mode=("wrap", "constant")) * 9.0
-    mx = ndi.maximum_filter(acc, size=(7, 7), mode=("wrap", "constant"))
+    acc = acc.reshape(nth, nr)
+    # past 180 degrees the same lines come round again with their offset negated: without that flip an upright line,
+    # the most usual side of all, would lose part of its votes to the seam
+    acc = np.concatenate([acc[-4:, ::-1], acc, acc[:4, ::-1]])
+    acc = ndi.uniform_filter(acc, 3, mode="constant") * 9.0
+    mx = ndi.maximum_filter(acc, size=(7, 7), mode="constant")[4:-4]
+    acc = acc[4:-4]
     pk = np.argwhere((acc == mx) & (acc >= 0.1 * min(w, h)))
     vals = acc[pk[:, 0], pk[:, 1]]
     lines = []
@@ -457,37 +513,88 @@ def _hough(edges, ang, mag, t, n=60):
             lines.append((th, rho, float(vals[i])))
         if len(lines) >= n:
             break
-    return lines
+    by_dir = np.argsort(th0)
+    lines = [_settle(l, X, Y, th0, wt, by_dir, th0[by_dir]) for l in lines]
+    # the photo's own border (a filter's rim, a blurred frame of px) is no edge of anything in it
+    return [l for l in lines if not (abs(math.sin(l[0])) < 0.01 and abs(l[1]) > w / 2.0 - rim or
+                                     abs(math.cos(l[0])) < 0.01 and abs(l[1]) > h / 2.0 - rim)]
 
 
-def _supports(lines, edges, ang, shape):
-    """For each line, the running count of samples along it that sit on an edge of the same direction."""
+def _settle(line, X, Y, th0, wt, by_dir, dirs):
+    """The line fitted to the edge pixels beside it: half a degree, the step of the search, is several px at the ends
+    of a long side. Kept only while it stays the same line. by_dir lists the pixels in the order of their directions
+    (dirs), so that only the few of the line's own direction are looked at."""
+    th, rho, votes = line
+    for reach in (2.5, 1.5):
+        c, s = math.cos(th), math.sin(th)
+        t = th % math.pi
+        like = [by_dir[np.searchsorted(dirs, t + turn - 0.101):np.searchsorted(dirs, t + turn + 0.101)]
+                for turn in (-math.pi, 0.0, math.pi)]           # directions come round again at 180 degrees
+        i = np.sort(np.concatenate(like))
+        i = i[(np.abs(X[i] * c + Y[i] * s - rho) < reach) & (np.abs(np.sin(th0[i] - th)) < 0.1)]
+        if len(i) < 20:
+            return line
+        w, x, y = wt[i], X[i], Y[i]
+        mx, my = float(np.average(x, weights=w)), float(np.average(y, weights=w))
+        dx, dy = x - mx, y - my
+        a = 0.5 * math.atan2(2 * float((w * dx * dy).sum()), float((w * dx * dx).sum() - (w * dy * dy).sum()))
+        new = a + math.pi / 2                                   # the normal of the main direction
+        new += math.pi * round((th - new) / math.pi)
+        r = mx * math.cos(new) + my * math.sin(new)
+        if abs(new - th) > math.radians(1.0) or abs(mx * c + my * s - rho) > 2.0:
+            return line
+        th, rho = new, r
+    return th, rho, votes
+
+
+def _supports(lines, edges, ang, shape, reach=1, k=0.0):
+    """For each line, the running count of samples along it that sit on an edge of the same direction (within reach
+    px of it), and of the samples that are inside the photo (a line of the lens bend k is followed along its bow)."""
     h, w = shape
-    D = int(math.ceil(math.hypot(w, h) / 2)) + 2
+    D = _span(w, h, k)
     ts = np.arange(-D, D + 1, dtype=float)
-    cums = []
+    cums, seen = [], []
     for th, rho, _ in lines:
         nx, ny = math.cos(th), math.sin(th)
         px, py = w / 2.0 + rho * nx - ts * ny, h / 2.0 + rho * ny + ts * nx
         hit = np.zeros(len(ts), bool)
-        for o in (-1.0, 0.0, 1.0):
-            xi, yi = np.floor(px + o * nx).astype(int), np.floor(py + o * ny).astype(int)
+        for o in np.arange(-reach, reach + 1.0):
+            qx, qy = px + o * nx, py + o * ny
+            if k:
+                qx, qy = _distort(qx, qy, k, (w / 2.0, h / 2.0), math.hypot(w, h) / 2.0)
+            xi, yi = np.floor(qx).astype(int), np.floor(qy).astype(int)
             ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
             e = np.zeros(len(ts), bool)
             e[ok] = edges[yi[ok], xi[ok]] & (np.abs(np.sin(ang[yi[ok], xi[ok]] - th)) < 0.21)
             hit |= e
+            if o == 0:
+                seen.append(np.concatenate([[0], np.cumsum(ok)]))
         cums.append(np.concatenate([[0], np.cumsum(hit)]))
-    return np.array(cums, dtype=np.float64), D
+    return (np.array(cums, dtype=np.float64).reshape(len(lines), 2 * D + 2), D,
+            np.array(seen, dtype=np.float64).reshape(len(lines), 2 * D + 2))
 
 
-def _edge_quads(small, mag, ang, edges, t, top=16):
-    """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px)."""
+def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
+    """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px). With a
+    lens bend k the sides are sought as that lens bows them; the corners returned are where they are in the photo.
+    coarse is _edge_maps(small, COARSE) when the caller has it; a quad is marked coarse when one of its sides is a
+    line that only that look found."""
     h, w = small.shape[:2]
-    lines = _hough(edges, ang, mag, t)
+    lines = _hough(edges, ang, mag, t, k=k)
+    # A second, coarser look for the sides the first cannot see: against rough plaster, canvas weave or noise a
+    # sheet's edge is hardly stronger than the texture beside it, and a smeared edge (camera shake) has no steep
+    # place at all; over a wider scale the texture averages out and the smear is one edge. The lines the first
+    # look did not find are added, and every line is judged on the edges of either scale, whichever hold it better.
+    mag2, ang2, edges2, t2 = coarse or _edge_maps(small, COARSE)
+    fine = len(lines)
+    lines += [l for l in _hough(edges2, ang2, mag2, t2, n=30, rim=4 + 2 * COARSE, k=k)
+              if not any(abs(math.sin(l[0] - m[0])) < 0.03 and
+                         abs(l[1] - (m[1] if math.cos(l[0] - m[0]) > 0 else -m[1])) < 3 for m in lines)]
     N = len(lines)
     if N < 4:
         return []
-    cums, D = _supports(lines, edges, ang, (h, w))
+    cums, D, seen = _supports(lines, edges, ang, (h, w), k=k)
+    cums2 = _supports(lines, edges2, ang2, (h, w), reach=2, k=k)[0]
     th = np.array([l[0] for l in lines])
     rho = np.array([l[1] for l in lines])
     nx, ny = np.cos(th), np.sin(th)
@@ -498,21 +605,27 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
         Py = (nx[:, None] * r[None, :] - r[:, None] * nx[None, :]) / det
     T = (Px - w / 2.0) * (-ny[:, None]) + (Py - h / 2.0) * nx[:, None]      # T[i, j]: where j meets i, along i
     mind = min(w, h)
-    pairs, pdir, pvote = [], [], []
+    pairs, pdir, pvote, steep = [], [], [], []
     for i in range(N):
         for j in range(i + 1, N):
-            if abs(math.sin(th[i] - th[j])) < 0.5:
+            # opposite sides: within 30 degrees of each other, or up to 60 where the view is steep (the two sides that
+            # run away from the camera then draw together like rails)
+            apart = abs(math.sin(th[i] - th[j]))
+            if apart < 0.87:
                 s = 1.0 if math.cos(th[i] - th[j]) > 0 else -1.0
-                if abs(rho[i] - s * rho[j]) >= 0.08 * mind:
+                if apart >= 0.5 or abs(rho[i] - s * rho[j]) >= 0.08 * mind:
                     pairs.append((i, j))
                     pdir.append(math.atan2(math.sin(2 * th[i]) + math.sin(2 * th[j]),
                                            math.cos(2 * th[i]) + math.cos(2 * th[j])) / 2)
                     pvote.append(lines[i][2] + lines[j][2])
+                    steep.append(apart >= 0.5)
     if len(pairs) < 2:
         return []
-    keep = np.argsort(-np.array(pvote))[:500]
-    pairs = [pairs[k] for k in keep]
-    pdir = np.array([pdir[k] for k in keep])
+    # the strongest of each kind: most steep pairs are chance, and must not crowd out the others
+    by_vote, steep = np.argsort(-np.array(pvote)), np.array(steep)
+    keep = np.concatenate([by_vote[~steep[by_vote]][:500], by_vote[steep[by_vote]][:120]])
+    pairs = [pairs[i] for i in keep]
+    pdir = np.array([pdir[i] for i in keep])
     A, B = np.triu_indices(len(pairs), 1)
     sel = np.abs(np.sin(pdir[A] - pdir[B])) > math.sin(math.radians(40))
     A, B = A[sel], B[sel]
@@ -525,9 +638,11 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     C = np.stack([np.stack([Px[a, b], Py[a, b]], -1) for a, b in ((I, K), (I, L), (J, L), (J, K))], 1)  # (n,4,2)
     fin = np.isfinite(C).all((1, 2))
     tol = 1.5
-    with np.errstate(invalid="ignore"):
-        cin = (C[..., 0] > -tol) & (C[..., 0] < w + tol) & (C[..., 1] > -tol) & (C[..., 1] < h + tol)
-        near = (C[..., 0] > -0.25 * w) & (C[..., 0] < 1.25 * w) & (C[..., 1] > -0.25 * h) & (C[..., 1] < 1.25 * h)
+    C = np.where(fin[:, None, None], C, 0.0)
+    # where the corners are in the photo (Cp): the same, unless a lens bend was taken out of the lines
+    Cp = np.stack(_distort(C[..., 0], C[..., 1], k, (w / 2.0, h / 2.0), math.hypot(w, h) / 2.0), -1) if k else C
+    cin = (Cp[..., 0] > -tol) & (Cp[..., 0] < w + tol) & (Cp[..., 1] > -tol) & (Cp[..., 1] < h + tol)
+    near = (Cp[..., 0] > -0.25 * w) & (Cp[..., 0] < 1.25 * w) & (Cp[..., 1] > -0.25 * h) & (Cp[..., 1] < 1.25 * h)
     inside = fin & near.all(1) & (cin.sum(1) >= 3)      # one corner may lie outside: a work cut off by the photo
     e = np.roll(C, -1, 1) - C
     z = e[..., 0] * np.roll(e, -1, 1)[..., 1] - e[..., 1] * np.roll(e, -1, 1)[..., 0]
@@ -536,7 +651,7 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     ok = inside & conv & (lens.min(1) > 0.1 * mind)
     if not ok.any():
         return []
-    I, J, K, L, C, lens = I[ok], J[ok], K[ok], L[ok], C[ok], lens[ok]
+    I, J, K, L, C, Cp, lens = I[ok], J[ok], K[ok], L[ok], C[ok], Cp[ok], lens[ok]
 
     # where each line is inside the picture (its t range), so a side running out of the photo is judged on the part
     # that is in it
@@ -552,11 +667,12 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     def sup(li, ta, tb):
         lo, hi = np.minimum(ta, tb), np.maximum(ta, tb)
         pad = 0.04 * (hi - lo)                      # corners may be rounded, occluded or shadowed
-        vlo, vhi = np.maximum(lo + pad, tv0[li]), np.minimum(hi - pad, tv1[li])
+        vlo, vhi = (lo + pad, hi - pad) if k else (np.maximum(lo + pad, tv0[li]), np.minimum(hi - pad, tv1[li]))
         a = np.clip(np.floor(vlo + D).astype(int), 0, 2 * D + 1)
         b = np.clip(np.ceil(vhi + D).astype(int), 0, 2 * D + 1)
-        s = (cums[li, b] - cums[li, a]) / np.maximum(1, b - a)
-        return np.where(vhi - vlo >= 0.5 * (hi - lo - 2 * pad), s, 0.0)
+        n = seen[li, b] - seen[li, a] if k else b - a        # a bowed line: in sight where its samples are
+        s = np.maximum(cums[li, b] - cums[li, a], cums2[li, b] - cums2[li, a]) / np.maximum(1, n)
+        return np.where((n if k else vhi - vlo) >= 0.5 * (hi - lo - 2 * pad), s, 0.0)
     S = np.stack([sup(I, T[I, K], T[I, L]), sup(L, T[L, I], T[L, J]), sup(J, T[J, L], T[J, K]),
                   sup(K, T[K, J], T[K, I])], 1)
     x, y = C[..., 0], C[..., 1]
@@ -571,16 +687,17 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     # the best supported, and the largest well supported: a frame's outer edge lies only a few px outside its
     # mouldings and the painting's edge, so near-duplicates are suppressed finely
     by_score = idx[np.argsort(-score[idx])]
-    by_area = [k for k in idx[np.argsort(-area[idx])] if smin[k] >= 0.6]
+    by_area = [i for i in idx[np.argsort(-area[idx])] if smin[i] >= 0.6]
     for order, n in ((by_score, top), (by_area, top // 2)):
         added = 0
-        for k in order:
+        for i in order:
             if added >= n:
                 break
-            q = _order(C[k])
+            q = _order(Cp[i])
             if any(np.abs(q - o["quad"]).max() < 0.005 * diag for o in out):
                 continue
-            out.append({"quad": q, "support": float(smin[k]), "score": float(score[k]), "area": float(area[k])})
+            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i]),
+                        "coarse": bool(max(I[i], J[i], K[i], L[i]) >= fine)})
             added += 1
     return out
 
@@ -645,7 +762,7 @@ def _side(img, a, b, ctr, win, passes=2):
         v = np.median(col[:, -k:].mean(1) - col[:, :k].mean(1), axis=0)
         cn = float(np.linalg.norm(v))
         retry = it == 0 and w == win and wide > 1.3 * win
-        if cn < 0.012:
+        if cn < EDGE_MIN:
             if retry:
                 w = wide
                 continue
@@ -690,15 +807,70 @@ def _side(img, a, b, ctr, win, passes=2):
             sq = max(0.15, 1.4826 * float(np.median(np.abs(rq))))
             wq = np.where(np.abs(rq) < 4.685 * sq, (1 - (rq / (4.685 * sq)) ** 2) ** 2, 0.0)
         inq = np.abs(rq) < max(0.8, 3 * sq)
-        if abs(cq[2]) <= 0.02 * L and sq < 0.8 * s and inq.sum() >= 0.8 * inl.sum():
+        bowed = abs(cq[2]) <= 0.02 * L and sq < 0.8 * s and inq.sum() >= 0.8 * inl.sum()
+        if bowed:
             curve = cq if it < passes - 1 else None
             inl, r = inq, rq
+        # the edge's course, to look for it past its ends later (_runs): its line and its bow over the side, and how
+        # strong it is along the side
+        res["course"] = {"start": a, "along": d, "across": n, "line": line, "bow": cq if bowed else None,
+                         "middle": float(ts.mean()), "half": 0.5 * float(ts[-1] - ts[0]), "length": L,
+                         "strength": float(np.median(strength[valid]))}
         res.update(pts=pts[inl], line=line, support=float(inl.sum()) / m_eff, contrast=cn,
                    resid=float(np.sqrt(np.mean(r[inl] ** 2))) if inl.any() else None, tpos=ts[valid][inl] / L)
         res["ends"] = ends
         res["normal"], res["axis"] = n, v / cn       # for the edge width, measured later at working size
         it += 1
     return res
+
+
+def _held(img, sd, t):
+    """Share (0..1) of the places at distances t (px) from a side's start, along its course and past its ends too,
+    where the side's edge is there; None when fewer than half of them are in the photo or the side has no edge."""
+    co = sd.get("course")
+    if co is None:
+        return None
+    h, w = img.shape[:2]
+    nl, cl = co["line"]
+    p = co["start"] + t[:, None] * co["along"]
+    p = p - (p @ nl + cl)[:, None] * nl
+    if co["bow"] is not None:
+        u = (t - co["middle"]) / max(1e-9, co["half"])
+        p = p + (co["bow"] @ np.stack([np.ones(len(t)), u, u * u]))[:, None] * co["across"]
+    ss = np.arange(-3.0, 3.25, 0.5)
+    P = p[:, None, None, :] + ss[None, :, None, None] * co["across"] + \
+        np.array([-1.0, 0.0, 1.0])[None, None, :, None] * co["along"]
+    ok = ((P > 0) & (P < np.array([w, h]))).all((1, 2, 3))
+    if ok.sum() < 0.5 * len(t):
+        return None
+    der = np.gradient(_sample(img, P[..., 0], P[..., 1]).mean(2) @ sd["axis"], 0.5, axis=1)
+    der = ((np.roll(der, 1, 1) + 2 * der + np.roll(der, -1, 1)) / 4)[:, 1:-1]
+    j = np.argmax(der, 1)
+    there = (der[np.arange(len(t)), j] > 0.5 * co["strength"]) & (np.abs(ss[1:-1][j]) <= 2.0)
+    return float(there[ok].mean())
+
+
+def _runs(img, sd, corner, end):
+    """How much (0..1) of the edge of a side is there just beyond one of its corners, just short of it, and all the way
+    from it to the photo's border (1 for a corner that is as good as on the border). An edge that runs on past the
+    corner belongs to something longer than the side; one that stops before the corner was drawn out to it. end is 0
+    for the corner the side starts at, 1 for the one it ends at. None where the photo does not tell."""
+    co = sd.get("course")
+    if co is None:
+        return None, None, None
+    h, w = img.shape[:2]
+    sign, L = 1.0 if end else -1.0, co["length"]
+    at = float((np.asarray(corner, float) - co["start"]) @ co["along"])
+    room = min((size - 4 - c) / e if e > 1e-9 else (4 - c) / e if e < -1e-9 else math.inf
+               for c, e, size in zip(corner, sign * co["along"], (w, h)))
+    # a paper margin, a mat or a frame is seldom narrower than 5% of the side that crosses it: an outer edge runs on
+    # that far at least past the inner line it was joined to
+    near, first, last = max(3.0, 0.01 * L), 0.015 * L, min(0.05 * L, room)
+    past = _held(img, sd, at + sign * np.linspace(first, last, 12)) if last >= 0.03 * L else None
+    border = 1.0
+    if room >= 0.02 * L:
+        border = _held(img, sd, at + sign * np.linspace(first, room, 12 + int(room / max(4.0, 0.02 * L))))
+    return past, _held(img, sd, at - sign * np.linspace(near, near + 0.04 * L, 12)), border
 
 
 def _rise(prof, step):
@@ -749,10 +921,11 @@ def _side_widths(img, sides, scale, reach=12.0):
 
 
 def _refine(img, quad, win):
-    """Refine a quadrilateral on the full-resolution picture: four sides of sub-pixel edge points and their lines,
-    and which corners are real (an edge reaches the corner along at least one of its sides: not a point where the
-    lines of two different objects, a painting and its neighbour, happen to meet; one outside the photo is
-    unknown, None)."""
+    """Refine a quadrilateral on the full-resolution picture: four sides of sub-pixel edge points and their lines;
+    corners, which of the four are real (an edge reaches the corner along at least one of its sides: not a point where
+    the lines of two different objects, a painting and its neighbour, happen to meet; None for one that is out of the
+    photo or on its border, so not seen); open, whether two facing sides run on past the side between them and out of
+    the photo."""
     q = np.asarray(quad, float)
     ctr = q.mean(0)
     sides = [_side(img, q[s], q[(s + 1) % 4], ctr, win) for s in range(4)]
@@ -766,15 +939,37 @@ def _refine(img, quad, win):
         except np.linalg.LinAlgError:
             pass
     h, w = img.shape[:2]
-    corners = []
+    rim = _rim(w, h)
+    corners, beyond, out_of_photo = [], [], []      # per corner; the last two: of either side that meets there
     for s in range(4):
         x, y = out["quad"][s]
-        reach = [v for v in ((sides[s].get("ends") or [None, None])[0], (sides[s - 1].get("ends") or [None, None])[1])
+        before, after = sides[s - 1], sides[s]                  # the side that ends here, the one that starts here
+        reach = [v for v in ((after.get("ends") or [None, None])[0], (before.get("ends") or [None, None])[1])
                  if v is not None]
-        if not (-1 <= x <= w + 1 and -1 <= y <= h + 1):
-            corners.append(None)
+        # A real corner is where both edges end. Where one runs on past it and the other stops short of it, or
+        # both run on, two lines of different things were drawn out until they met: a sheet's edge and the edge of
+        # its painted area, a side and a line inside the painting, two lines of a tiled wall.
+        (b_past, b_near, b_border), (a_past, a_near, a_border) = (_runs(img, before, (x, y), 1),
+                                                                  _runs(img, after, (x, y), 0))
+        b_on, a_on, b_out, a_out = [v is not None and v >= RUNS_ON for v in (b_past, a_past, b_border, a_border)]
+        b_short, a_short = [v is not None and v <= 1 - RUNS_ON for v in (b_near, a_near)]
+        # too close to the photo's border to be sure that one runs on past the corner: it may if the other stops short
+        beyond.append((b_on or b_past is None and b_out and a_short, a_on or a_past is None and a_out and b_short))
+        out_of_photo.append((b_out, a_out))
+        if not (rim <= x <= w - rim and rim <= y <= h - rim):
+            # on the photo's border or outside it: not seen, unless an edge that stops short of it shows that the
+            # corner was made up
+            corners.append(False if b_short or a_short else None)
         else:
-            corners.append(bool(reach) and max(reach) >= 0.3)
+            corners.append(bool(reach) and max(reach) >= 0.3 and
+                           not (b_on and a_on or b_on and a_short or a_on and b_short))
+    out["open"] = False
+    for s in range(4):          # a side both of whose neighbours run on past it lies inside what they bound
+        e = (s + 1) % 4
+        if beyond[s][0] and beyond[e][1]:
+            corners[s], corners[e] = [None if v is None else False for v in (corners[s], corners[e])]
+            # and what they bound is cut off by the photo when they run on to its border
+            out["open"] |= out_of_photo[s][0] and out_of_photo[e][1]
     out["corners"] = corners
     return out
 
@@ -891,7 +1086,9 @@ def _segments(rows, tau):
 
 def _same_material(ci, cj, tol=0.1):
     """Whether two linear colours can be one material under different amounts of the same light: equal
-    chromaticity over the channels neither has clipped (a lamp clips red first near white), lightness within 2.5x."""
+    chromaticity over the channels neither has clipped (a lamp clips red first near white), lightness within 2.5x.
+    Near black the chromaticity is only known to a few 8-bit levels and the wall's flare, so it counts for less
+    there: a thin black frame under a warm lamp is one frame, though its sides differ by 0.1 and more."""
     yr = float(ci @ LUM) / float(cj @ LUM)
     if not 0.4 <= yr <= 2.5:
         return False
@@ -900,13 +1097,29 @@ def _same_material(ci, cj, tol=0.1):
         return bool(min(ci @ LUM, cj @ LUM) >= 0.4)            # both clipped white
     k = np.where(ok)[0]
     li, lj = np.log(ci[k]), np.log(cj[k])
-    return bool(np.abs((li - li[0]) - (lj - lj[0])).max() <= tol)
+    return bool(np.abs((li - li[0]) - (lj - lj[0])).max() <= tol + 0.001 / min(ci[k].min(), cj[k].min()))
 
 
-def _bands(small, quad, aspect, whole=False):
+def _papery(lab, lin, wall=None):
+    """Whether a band's colour (median Lab, and linear) can be paper or a mat: light and near-neutral. A warm lamp
+    turns white paper as yellow as light wood, so without more the limit is wide (C* 40). wall: the linear colour
+    of plain wall or table round the work, under the same light; when that is light enough to be white itself (a
+    navy wall under a warm lamp also looks greyer than white paper does), the more neutral of the two, and the
+    band is far more colourful (light wood, kraft board), the band is not paper under any lamp."""
+    if not (lab[0] >= 62 and math.hypot(lab[1], lab[2]) <= 40):
+        return False
+    if wall is None or float(np.asarray(wall, float) @ LUM) < LIGHT_WALL * float(np.asarray(lin, float) @ LUM):
+        return True
+    cb, cw = (np.log(np.maximum(c, 1e-4)) for c in (np.asarray(lin, float), np.asarray(wall, float)))
+    cb, cw = np.array([cb[0] - cb[1], cb[2] - cb[1]]), np.array([cw[0] - cw[1], cw[2] - cw[1]])
+    return not (np.linalg.norm(cw) < np.linalg.norm(cb) and np.linalg.norm(cb - cw) > PAPER_TINT)
+
+
+def _bands(small, quad, aspect, whole=False, wall=None):
     """Look inward from each side of the outer boundary for bands of material that go all round: a frame, a mat, a
     paper margin. Per side: the band depth (fraction of that dimension), whether it ends at a straight edge (and
-    that edge), its colour, and the rows of light, near-neutral material (evidence for light and colour).
+    that edge), its colour, and the rows of light, near-neutral material (evidence for light and colour). wall:
+    the colour of plain wall round the work, if any (see _papery).
 
     A painting can have a flat area along one edge (a sky) that is as uniform as a mat; it is told apart because
     it does not go all round. Each side's strip is cut at straight steps parallel to the side; the segments'
@@ -962,19 +1175,27 @@ def _bands(small, quad, aspect, whole=False):
     for k, (s, i, c) in enumerate(items):
         light_of.setdefault(root(k), []).append(float(c @ LUM))
     lightest = max(shared, key=lambda g: np.median(light_of[g])) if shared else None
+    if lightest is not None and wall is not None:
+        # light wood or kraft board all round, against a wall that shows the light is not that yellow: no reference
+        mine = [(per[s][0][i][2], c) for k, (s, i, c) in enumerate(items) if root(k) == lightest]
+        if not _papery(np.median([m[0] for m in mine], axis=0), np.median([m[1] for m in mine], axis=0), wall):
+            lightest = None
     sides = []
     for s, (segs, u, rows, k0, k1, depth) in enumerate(per):
-        band = []
+        band, idx = [], []
         for i, g in enumerate(segs):
             if not g[3] or group.get((s, i)) not in shared:
+                if i == 0 and g[3] and g[1] <= max(4, int(0.03 * depth)) and len(segs) > 1:
+                    continue       # a sliver of something else first: the frame's cast shadow, taken into this side
                 break
             band.append(g)
+            idx.append(i)
         info = {"depth": 0.0, "rows": 0, "straight": False, "colour": None, "cells": [], "cols": (k0, k1),
                 "edge": None}
         if whole and band and band[-1][1] >= rows.shape[0] - 3:
             band = []              # plain all the way in from the picture's border: a wall round a small work
         if band:
-            paper = [g[2][0] >= 62 and math.hypot(g[2][1], g[2][2]) <= 40 for g in band]   # light, near-neutral
+            paper = [_papery(g[2], g[6], wall) for g in band]       # light, near-neutral
             i = 0
             while i < len(band) and not paper[i]:
                 i += 1                                          # the frame's mouldings
@@ -1001,10 +1222,11 @@ def _bands(small, quad, aspect, whole=False):
             # (a thumb, a pencil mark or a fading wash is not), and not clipped (counted: the light is strongest
             # there). A sheet's plain paper is used to a fifth of the way in, never deeper: a pale wash further in
             # would pass for shade.
-            lr = np.concatenate([np.arange(g[0], g[1]) for i, g in enumerate(band)
+            lr = np.concatenate([np.arange(g[0], g[1]) for i, g in zip(idx, band)
                                  if group.get((s, i)) == lightest] or [np.zeros(0, int)]).astype(int)
             lr = lr[lr < max(4, int(0.2 * depth))] if not frame_part else lr
             info["cells"], info["clipped_rows"] = _band_cells(turn[s](lab), turn[s](lin), lr, tau)
+            info["mat"] = bool(frame_part)
         sides.append(info)
     return {"sides": sides, "size": (pw, ph), "H": Hm, "to_xy": to_xy, "tau": tau, "u_int": u_int}
 
@@ -1193,6 +1415,8 @@ def _nn_noise(uv, r):
 
 SPLINE_LAM = 0.3       # smoothing of the spline on what the cubic leaves (uv spans about -1..1)
 SPLINE_GATE = 1.6      # ... used only when the cubic leaves this many times the neighbour-to-neighbour noise
+SPLINE_ALL = 0.04      # ... through every cell only if it passes 95% of them this closely (log light; the benchmark's
+                       # soft shadows leave 0.02, its hard ones and a second surface beside the work 0.08 and more)
 
 
 def _light_field(uv, logy, side, top=3, low=None):
@@ -1201,9 +1425,11 @@ def _light_field(uv, logy, side, top=3, low=None):
     Light on a wall or a sheet is a smooth function of the position on that plane (a lamp's falloff, a broad
     hotspot, vignetting), which a cubic fitted all round follows to about 1-3% over the work; when it leaves
     structure clearly above the noise between neighbouring cells (the soft edge of a shadow), a smoothing spline
-    on its residuals follows that too. low: (uv, log light) of clipped evidence, where the light is at least that:
-    added where the model falls short of it (censored data). Returns (predict(uv) -> log light, name, scatter,
-    inliers over the unclipped evidence)."""
+    on its residuals follows that too. The robust fit sets aside what a cubic cannot follow, which may be blemishes or
+    the whole of a soft shadow, so when that is more than a twentieth of the cells a cubic and spline through every
+    cell is tried: blemishes and hard edges stay off it, the soft shadow does not. low: (uv, log light) of clipped
+    evidence, where the light is at least that: added where the model falls short of it (censored data). Returns
+    (predict(uv) -> log light, name, scatter, inliers over the unclipped evidence)."""
     beta, s = _robust_lstsq(_poly(uv, 2), logy)
     inl = np.abs(logy - _poly(uv, 2) @ beta) < max(3 * s, 0.015)        # paint marks, a thumb, a nail hole
     seen = len(set(side[inl].tolist()))
@@ -1232,6 +1458,18 @@ def _light_field(uv, logy, side, top=3, low=None):
         q = np.asarray(q, float).reshape(-1, 2)
         v = _poly(q, deg) @ beta
         return v + spl(q) if spl is not None else v
+
+    if inl.mean() < 0.95 and top == 3 and len(set(side.tolist())) == 4 and len(uv) >= 60 and \
+            not (low is not None and len(low[0])) and \
+            (np.ptp(pred(uv[inl])) >= FIELD_MIN or (np.abs(logy - pred(uv)) > 0.1).mean() > 0.05):
+        # (with even light otherwise, small steps are the material's own, such as the lit and shaded sides of a frame)
+        b_all = np.linalg.lstsq(_poly(uv, 3), logy, rcond=None)[0]
+        r = logy - _poly(uv, 3) @ b_all
+        s_all = _tps(uv, r, lam=SPLINE_LAM)
+        r = np.abs(r - s_all(uv))
+        if np.percentile(r, 95) <= SPLINE_ALL:
+            beta, spl, deg, name, s = b_all, s_all, 3, "cubic+spline", 1.4826 * float(np.median(r))
+            inl = r < max(3 * s, 0.015)
     return pred, name, max(s, 0.004), inl
 
 
@@ -1265,23 +1503,37 @@ def _field_grid(field, size, n=41):
     return (mean / np.exp(pred(np.c_[gu.ravel(), gv.ravel()]))).reshape(ny, nx).astype(np.float32)
 
 
-def _warp(lin, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), photo_size=None):
-    """Resample linear RGB onto the output rectangle (size w, h). Hinv maps output px to undistorted input px.
+def _spline(plane, pool, chunk=512):
+    """ndi.spline_filter(plane, order=3, output=float32, mode="mirror") in place of plane, a band of lines per thread:
+    the filter runs along one axis and then the other, and no line depends on its neighbours."""
+    h, w = plane.shape
+
+    def down(x):
+        plane[:, x:x + chunk] = ndi.spline_filter1d(plane[:, x:x + chunk], 3, 0, np.float32, "mirror")
+
+    def across(y):
+        plane[y:y + chunk] = ndi.spline_filter1d(plane[y:y + chunk], 3, 1, np.float32, "mirror")
+    list(pool.map(down, range(0, w, chunk)))
+    list(pool.map(across, range(0, h, chunk)))
+    return plane
+
+
+def _warp(plane, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), photo_size=None):
+    """Resample linear RGB onto the output rectangle (size w, h) and return it as 8-bit sRGB, with the masks of the
+    output px that fall inside the whole photo and of those that went past white. Hinv maps output px to undistorted
+    input px.
 
     Interpolating cubic spline, clamped to the four nearest input pixels so no ringing halo appears; the output is
-    sized so that nowhere is the input shrunk, so no prefilter is needed. post(chunk, y0) gets each block of rows
-    (output rows y0...) to apply the light and colour correction. Blocks run in threads (scipy releases the GIL).
-    lin may be a crop of the photo starting at offset; valid marks output px that fall inside the whole photo."""
-    h0, w0 = lin.shape[:2]
+    sized so that nowhere is the input shrunk, so no prefilter is needed. plane(ch) gives one linear channel, a fresh
+    float32 array: one at a time, so a large photo is never in memory whole as floats. post(chunk, y0, ch) gets each
+    block of rows (output rows y0...) to apply the light and colour correction. Blocks run in threads (scipy releases
+    the GIL). The planes may be a crop of the photo starting at offset."""
     Wo, Ho = size
     ox, oy = offset
-    Wp, Hp = photo_size or (w0, h0)
     workers = max(1, min(8, os.cpu_count() or 1))
-    with ThreadPoolExecutor(workers) as pool:
-        coef = list(pool.map(lambda ch: ndi.spline_filter(lin[..., ch], order=3, output=np.float32, mode="mirror"),
-                             range(3)))
-    out = np.empty((Ho, Wo, 3), np.float32)
+    out = np.empty((Ho, Wo, 3), np.uint8)
     valid = np.ones((Ho, Wo), bool)
+    over = np.zeros((Ho, Wo), bool)
     us = np.arange(Wo, dtype=np.float64) + 0.5
 
     def block(y0):
@@ -1293,22 +1545,29 @@ def _warp(lin, Hinv, size, k1, c, R, post=None, rows=128, offset=(0.0, 0.0), pho
         xs, ys = X / Z, Y / Z
         if k1:
             xs, ys = _distort(xs, ys, k1, c, R)
-        valid[y0:y1] = (xs > -0.5) & (xs < Wp + 0.5) & (ys > -0.5) & (ys < Hp + 0.5)
+        if ch == 0:
+            Wp, Hp = photo_size or (w0, h0)
+            valid[y0:y1] = (xs > -0.5) & (xs < Wp + 0.5) & (ys > -0.5) & (ys < Hp + 0.5)
         ix, iy = xs - ox - 0.5, ys - oy - 0.5
         fx = np.clip(np.floor(ix).astype(np.int32), 0, w0 - 2)
         fy = np.clip(np.floor(iy).astype(np.int32), 0, h0 - 2)
-        co = [iy.astype(np.float32), ix.astype(np.float32)]
-        for ch in range(3):
-            v = ndi.map_coordinates(coef[ch], co, order=3, mode="mirror", prefilter=False, output=np.float32)
-            a, b = lin[fy, fx, ch], lin[fy, fx + 1, ch]
-            cc, d = lin[fy + 1, fx, ch], lin[fy + 1, fx + 1, ch]
-            out[y0:y1, :, ch] = np.clip(v, np.minimum(np.minimum(a, b), np.minimum(cc, d)),
-                                        np.maximum(np.maximum(a, b), np.maximum(cc, d)))
+        v = ndi.map_coordinates(coef, [iy.astype(np.float32), ix.astype(np.float32)], order=3, mode="mirror",
+                                prefilter=False, output=np.float32)
+        a, b = lin[fy, fx], lin[fy, fx + 1]
+        cc, d = lin[fy + 1, fx], lin[fy + 1, fx + 1]
+        v = np.clip(v, np.minimum(np.minimum(a, b), np.minimum(cc, d)), np.maximum(np.maximum(a, b), np.maximum(cc, d)))
         if post is not None:
-            post(out[y0:y1], y0)
+            post(v, y0, ch)
+        over[y0:y1] |= v > 1.0
+        out[y0:y1, :, ch] = _to_srgb8(v)
     with ThreadPoolExecutor(workers) as pool:
-        list(pool.map(block, range(0, Ho, rows)))
-    return out, valid
+        for ch in range(3):
+            lin = plane(ch)
+            h0, w0 = lin.shape
+            coef = _spline(lin.copy(), pool)
+            list(pool.map(block, range(0, Ho, rows)))
+            del lin, coef
+    return out, valid, over
 
 
 # ---------------------------------------------------------------- checks
@@ -1428,8 +1687,7 @@ def _review(path, photo, quads, evid, boxes, result, change, rep):
 
     def fit(a):
         s = Hh / float(a.shape[0])
-        im = Image.fromarray(a if a.dtype == np.uint8 else io.to_u8(a))
-        return im.resize((max(1, int(round(a.shape[1] * s))), Hh), Image.LANCZOS), s
+        return _shrunk(a, (max(1, int(round(a.shape[1] * s))), Hh)), s
     p1, s1 = fit(photo)
     d = ImageDraw.Draw(p1)
     if evid is not None and len(evid):           # a sample of the evidence cells, so the photo stays visible
@@ -1529,6 +1787,15 @@ def _plausible(q, min_area, W, H):
     return max(s[0], s[2]) <= 3 * min(s[0], s[2]) and max(s[1], s[3]) <= 3 * min(s[1], s[3])
 
 
+def _whole_frame(cam, W, H):
+    """Whether the picture is still the whole frame a camera recorded (camera data, no sign of a crop, one of the
+    shapes cameras record). Hardly anybody frames a sheet exactly to the edges of a photo by hand, so a plain border
+    all round such a photo is taken as wall or table round the work, not as the work's own paper margin."""
+    shape = max(W, H) / float(min(W, H))
+    return bool(cam["camera_photo"] and not cam["focal_note"] and
+                any(abs(shape - r) <= 0.015 * r for r in (1.0, 4 / 3.0, 3 / 2.0, 16 / 9.0)))
+
+
 def _square_on(q):
     """Every side within 1.5 degrees of horizontal or vertical: no perspective and no turn to undo. In a picture
     without camera data that is a shape painted inside a flat picture, or a flat scan with its paper margin."""
@@ -1563,6 +1830,200 @@ def _continues(small, q):
     return out
 
 
+def _holes(sd):
+    """Stretches of a side where its edge is not found, as fractions of its length from its start: at least 2% of
+    the side and three times the spacing of the places looked at."""
+    t = sd.get("tpos")
+    if t is None or len(t) < 8:
+        return []
+    gap = np.diff(t)
+    return [(float(t[i]), float(t[i + 1])) for i in np.where(gap > max(0.02, 3 * float(np.median(gap))))[0]]
+
+
+def _wall_between(img, strip, clear):
+    """Whether the strip between two parts of a find is the wall behind them. strip: its corners, the first two on
+    one of the two sides of the find that have the hole, the others on the facing side, going round; clear: px to
+    keep off an edge.
+
+    Wall between two works goes on past their top and bottom lines: at either end of the strip, what lies just
+    inside the line and what lies just outside it are one surface, side by side under the same light, so no step
+    at all shows there (less than _side would take for an edge) and neither is rougher than the other. A light band
+    painted across one canvas ends at the canvas's edge: however near the wall's colour, the wall beyond is another
+    tone or another texture. A band of exactly the wall's colour cannot be told from wall. Judged at each end that
+    has wall in the photo past it; at neither, nothing shows that it is wall."""
+    s = np.asarray(strip, float)
+    Hm = _hom([[0, 0], [1, 0], [1, 1], [0, 1]], s)
+    wide = 0.5 * float(np.linalg.norm(s[1] - s[0]) + np.linalg.norm(s[2] - s[3]))
+    long_ = 0.5 * float(np.linalg.norm(s[3] - s[0]) + np.linalg.norm(s[2] - s[1]))
+    v = (clear + np.arange(0.5, 2.0 * clear)) / max(1e-9, long_)        # from clear to three times that off the line
+    u = np.linspace(0.2, 0.8, int(np.clip(0.6 * wide, 8, 96)))          # off the parts and the cores of their shadows
+    h, w = img.shape[:2]
+    ends = 0
+    for end in (0, 1):
+        pair = []
+        for vv in (v, -v):          # just inside the line, just outside it
+            p = _apply(Hm, np.c_[np.tile(u, len(v)), np.repeat(1 - vv if end else vv, len(u))])
+            if ((p > 1) & (p < (w - 1, h - 1))).all():
+                pair.append(_sample(img, p[:, 0], p[:, 1]).reshape(len(v), len(u), 3))
+        if len(pair) < 2:
+            continue
+        ends += 1
+        step = np.median(pair[0].reshape(-1, 3), axis=0) - np.median(pair[1].reshape(-1, 3), axis=0)
+        rough = [float(np.median(_texture(io.rgb_to_lab(a) * 100.0))) for a in pair]
+        if float(np.linalg.norm(step)) >= EDGE_MIN or max(rough) > max(1.5, 2.0 * min(rough)):
+            return False            # 1.5: what plain wall stays below (as in _continues)
+    return ends > 0
+
+
+def _works(rgb, find, win, judge, depth=0):
+    """The separate works that one find spans, as they hang (from the left or the top), each refined and judged; []
+    when it is one work.
+
+    Works hung side by side at one height: their top edges are one line and their bottom edges another, so the quad
+    round all of them holds on four sides and is the outermost. Its top and bottom then have a hole at the same place
+    (the wall between two works), and from hole to hole run the two sides that face each other. A thumb on each side
+    of a held sheet makes such holes too, but no edge runs between them; a light stripe painted from top to bottom of
+    one canvas makes them with clean edges between, but is not the wall (_wall_between)."""
+    q, sides = find["quad"], find["ref"]["sides"]
+    for i in (0, 1):                # holes in top and bottom, then in right and left
+        facing = [(a1, b1, a2, b2) for a1, b1 in _holes(sides[i]) for a2, b2 in _holes(sides[i + 2])
+                  if min(b1, 1 - a2) - max(a1, 1 - b2) > 0.5 * min(b1 - a1, b2 - a2)]
+        for a1, b1, a2, b2 in sorted(facing, key=lambda v: v[0] - v[1])[:3]:       # the widest first
+            j = (i + 1) % 4
+            go, back = q[j] - q[i], q[(i + 3) % 4] - q[i + 2]          # along the side, and along the one facing it
+            p1, p2, p3, p4 = q[i] + a1 * go, q[i] + b1 * go, q[i + 2] + a2 * back, q[i + 2] + b2 * back
+            if not _wall_between(rgb, [p1, p2, p3, p4], win):
+                continue
+            # each part's corners, and which of its sides is the new one, facing the other part
+            parts = (([q[0], p1, p4, q[3]], 1), ([p2, q[1], q[2], p3], 3)) if i == 0 else \
+                (([q[0], q[1], p1, p4], 2), ([p3, p2, q[2], q[3]], 0))
+            found = []
+            for corners, new in parts:
+                ref = _refine(rgb, np.array(corners), win)
+                part = {"quad": ref["quad"], "ref": ref, "source": find["source"]}
+                judge(part)
+                # its edges hold (even if it is too small to be taken for a work itself), and the side that faces
+                # the other part is as clean a line as its other three: where a band of a painting has the colour
+                # of the wall, the sides have holes too, but the band's border is a painted one
+                if ref["support"] >= 0.5 and all(v is True for v in ref["corners"]):
+                    off = [sd["resid"] for sd in ref["sides"]]
+                    if off[new] <= max(0.4, 2.5 * float(np.median(off[:new] + off[new + 1:]))):
+                        found.append(part)
+            if len(found) == 2:
+                return [w for part in found
+                        for w in ((_works(rgb, part, win, judge, depth + 1) if depth < 2 else []) or [part])]
+    return []
+
+
+def _cut_off(best, cands, small, sc):
+    """When best is only the inside of something that the photo cuts off: (that candidate, the names of the sides it
+    runs out of the photo on, whether the band between the two is paper), else None.
+
+    Such a sheet or frame shows three sides or two, and the rectangle inside it (the painted area, the picture) is
+    then the outermost with four. The open boundary lies round it like a margin or a frame does: at an even, small
+    distance on the sides it has, on its lines on the others (a table that runs out of the photo lies at no even
+    distance round the sheet on it)."""
+    q, size = best["quad"], math.sqrt(_area(best["quad"]))
+    for c in cands:
+        if not c.get("open") or c["area"] < 1.03 * best["area"] or not _inside(q, c["quad"], -0.01 * size):
+            continue
+        o = c["quad"]
+        gap = np.array([np.abs(_off(o[i], o[(i + 1) % 4], q[[i, (i + 1) % 4]])) for i in range(4)]) / size
+        away = [i for i in range(4) if gap[i].mean() > 0.01]        # gap: per side, at either end of it
+        if not 2 <= len(away) <= 3 or gap[away].max() > min(0.2, 2.5 * gap[away].min()):
+            continue
+        t = np.linspace(0.15, 0.85, 40)[:, None]
+        mid = np.concatenate([(o[i] + q[i]) / 2 + t * ((o[(i + 1) % 4] + q[(i + 1) % 4]) - (o[i] + q[i])) / 2
+                              for i in away]) * sc
+        L, a, b = np.median(io.rgb_to_lab(_sample(small, mid[:, :1], mid[:, 1:])), axis=(0, 1)) * 100
+        return (c, [name for i, name in enumerate(("top", "right", "bottom", "left")) if i not in away],
+                bool(L >= 62 and math.hypot(a, b) <= 40))           # light, near-neutral: as in _bands
+    return None
+
+
+def _sheet_round(small, quad, blurred=False):
+    """When quad (detection px) is only the painted area of a sheet, or lies on it with some of its sides: (those
+    sides, the quad with them moved out to where the sheet ends, the narrowest width of the margin in px, whether
+    every side is accounted for), else None.
+
+    A sheet's margin goes all round. Out from a side that lies on the painted area's edge comes plain paper, which
+    ends a little further on at a straight step or where rough wall begins; a side on the sheet's own edge has the
+    same paper just inside it. So the quad is such a part when every side has the band, outside it or inside, of one
+    material and of even, small width (as in _cut_off). Wall is no such band: it ends on one side or two, at a
+    neighbour or at the edge of a cast shadow, and the other sides then have no wall inside them. With fewer than
+    three sides that have the band outside, each of them must have paint inside it: a white frame's shadow on a
+    white wall is the frame's own material in less light. With three that have it outside and a fourth that has it
+    on neither side, those three lie on the painted area and the fourth on something else (a line in rough wall):
+    not accounted for.
+    Where no end shows at all (a smeared photo, paper on a wall of its own colour) but two sides or three have a
+    paper margin inside that ends at a straight step, and the others have paint inside and that paper outside, the
+    margin is taken to be as wide there: a guess that the caller checks on the photo. In a blurred photo one such
+    side is enough: the blur hides a faint edge, and the photo is to be taken again anyway."""
+    q = np.asarray(quad, float)
+    sd = _sides(q)
+    aspect = (sd[0] + sd[2]) / max(1e-9, sd[1] + sd[3])
+    pw = 560 if aspect >= 1 else max(80, int(round(560 * aspect)))
+    ph = max(80, int(round(pw / aspect)))
+    size = math.sqrt(pw * ph)
+    lo, hi = max(4.0, 0.01 * size), 0.2 * size
+    D = int(hi) + 6
+    Hm = _hom([[0, 0], [pw, 0], [pw, ph], [0, ph]], q)
+    h, w = small.shape[:2]
+    to_xy = (lambda d, k: (k, d), lambda d, k: (pw - 1 - d, k), lambda d, k: (k, ph - 1 - d), lambda d, k: (d, k))
+
+    def strip(x, y):
+        p = _apply(Hm, np.c_[np.ravel(x) + 0.5, np.ravel(y) + 0.5])
+        R = _sample(small, p[:, 0], p[:, 1]).reshape(np.shape(x) + (3,))
+        return io.rgb_to_lab(R) * 100.0, _lin_f(R), ((p > 0) & (p < (w, h))).all(1).reshape(np.shape(x))
+    yy, xx = np.mgrid[int(ph * 0.3):int(ph * 0.7):2, int(pw * 0.15):int(pw * 0.85):2]
+    mid = strip(xx, yy)[0]
+    tau = float(np.clip(0.4 * np.median(np.concatenate([_texture(mid), _texture(np.transpose(mid, (1, 0, 2)))])),
+                        2.0, 5.0))                                  # as in _bands
+    out, ins, near = [], [], []     # per side, the plain band outside and inside it: (linear colour, Lab colour,
+    for s in range(4):              # width or None when it does not end, ends at a straight step); the colour
+        n = (pw, ph)[s % 2]         # just inside it. All from 3 px off the side: its own edge, blurred or bowed
+        dd, kk = np.mgrid[-D:D, int(0.15 * n):int(0.85 * n)]
+        lab, lin, seen = strip(*to_xy[s](dd, kk))
+        a, b = D - 3, D + 3
+        for keep, rows, rl, ok in ((out, lab[a::-1], lin[a::-1], seen[a::-1]), (ins, lab[b:], lin[b:], seen[b:])):
+            m = len(rows) if ok.all() else int(np.argmin(ok.all(1)))        # as far as the photo goes
+            segs = _segments(rows[:m], tau)[0] if m >= 8 else []
+            g = segs[0] if segs and segs[0][3] and segs[0][0] <= 3 else None
+            keep.append(g and (np.median(rl[g[0]:g[1]].reshape(-1, 3), axis=0), g[2],
+                               3 + (float(g[5][0] + g[5][1] * (rows.shape[1] - 1) / 2.0) if g[5] is not None else
+                                    g[1] + 0.5) if g[1] < m - 3 else None, bool(g[4])))
+        near.append(np.median(lin[b:b + max(4, int(lo))].reshape(-1, 3), axis=0))
+    same = lambda a, b: _same_material(np.maximum(a, 1e-4), np.maximum(b, 1e-4))
+    ends = [s for s in range(4) if out[s] and out[s][2] is not None and lo <= out[s][2] <= hi]
+    if ends:
+        paper = np.median([out[s][0] for s in ends], axis=0)
+        ends = [s for s in ends if same(out[s][0], paper)]      # not a side with wall up to a neighbour outside it
+        rest = [s for s in range(4) if s not in ends]
+        whole = all(ins[s] and same(ins[s][0], paper) for s in rest)
+        if not ends or not whole and len(ends) < 3 or len(ends) < 3 and any(same(near[s], paper) for s in ends):
+            return None
+        width = {s: out[s][2] for s in ends}
+        even = list(width.values()) + [ins[s][2] for s in rest if ins[s] and ins[s][3] and ins[s][2] is not None]
+        inner = ends
+    else:
+        edge = [s for s in range(4) if ins[s] and ins[s][3] and ins[s][2] is not None and lo <= ins[s][2] <= hi and
+                _papery(ins[s][1], ins[s][0])]
+        inner = [s for s in range(4) if s not in edge]
+        if len(edge) < (1 if blurred else 2) or not inner:
+            return None
+        paper = np.median([ins[s][0] for s in edge], axis=0)
+        if not all(same(ins[s][0], paper) for s in edge) or \
+                not all(out[s] and same(out[s][0], paper) and not same(near[s], paper) for s in inner):
+            return None
+        even = [ins[s][2] for s in edge]
+        width, whole = {s: float(np.median(even)) for s in inner}, True
+    if max(even) > 2.5 * min(even):
+        return None
+    wd = [width.get(s, 0.0) for s in range(4)]
+    box = np.array([[-wd[3], -wd[0]], [pw + wd[1], -wd[0]], [pw + wd[1], ph + wd[2]], [-wd[3], ph + wd[2]]])
+    return inner, _apply(Hm, box), min(width.values()) * math.sqrt(_area(q) / (pw * ph)), whole
+
+
 def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     """Candidate boundaries, best first: (list, note about Vision)."""
     H, W = rgb.shape[:2]
@@ -1574,12 +2035,15 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     mag, ang, edges, thr = maps
     win = 2.0 / sc + 3.0
     vq, note = _vision_quads(photo, (W, H))
-    jobs = [(e["quad"] / sc, win) for e in _edge_quads(small, mag, ang, edges, thr)]
+    coarse = _edge_maps(small, COARSE)
+    quads = _edge_quads(small, mag, ang, edges, thr, coarse=coarse)
+    jobs = [(e["quad"] / sc, win) for e in quads]
     jobs += [(v["quad"], max(6.0, 0.006 * diag)) for v in vq]
     with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
         refs = list(pool.map(lambda j: _refine(rgb, j[0], j[1]), jobs))
     ne = len(jobs) - len(vq)
-    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges"} for ref in refs[:ne]]
+    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges", "coarse": e.get("coarse", False)}
+             for e, ref in zip(quads, refs)]
     for v, ref in zip(vq, refs[ne:]):
         same = [c for c in cands if np.abs(c["quad"] - ref["quad"]).max() < 0.015 * diag]
         for c in same:
@@ -1587,11 +2051,17 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         if not same:
             cands.append({"quad": ref["quad"], "ref": ref, "source": "vision", "vision": v["confidence"]})
     min_area = 0.05 if camera_photo else 0.10
-    for c in cands:
+    full = np.array([[0, 0], [W, 0], [W, H], [0, H]], float)
+
+    def judge(c):
         sup = c["ref"]["support"]
         res = [s["resid"] for s in c["ref"]["sides"] if s["resid"] is not None]
         straight = 1.0 if not res else float(np.clip(1.2 - max(res) / (0.0015 * diag + 0.5), 0, 1))
-        conf = float(np.clip((sup - 0.3) / 0.5, 0, 1)) * straight
+        # the weakest side decides, eased a little by strong others: a pale sky against a pale wall hides part of one
+        # side of a work whose other three are plain to see. Only for one that fills a fair part of the photo: lines
+        # inside a painting make small, half-supported quads by chance
+        held = sup if sup < 0.45 or _area(c["quad"]) < 0.15 * W * H else 0.7 * sup + 0.3 * float(np.mean([s["support"] for s in c["ref"]["sides"]]))
+        conf = float(np.clip((held - 0.3) / 0.5, 0, 1)) * straight
         if c.get("vision"):
             conf = max(conf, 0.5 * conf + 0.5 * c["vision"] * min(1.0, sup / 0.5))
             sups = sorted(s["support"] for s in c["ref"]["sides"])
@@ -1603,7 +2073,14 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
                                                                                     for s in c["ref"]["sides"]]))]
         # a corner no edge reaches is where the lines of two objects cross (a painting's top edge running on to
         # its neighbour's side), not a corner of one
-        conf *= 0.7 ** sum(1 for v in c["ref"].get("corners", []) if v is False)
+        real, whole_edges = c["ref"]["corners"], conf
+        conf *= 0.7 ** real.count(False)
+        if real.count(True) < 3:
+            # one corner may be out of sight (cut off by the photo); with two unseen or made up, the side between
+            # them is no side of the work: it runs past the photo there, or is a line inside it
+            c["open"] = conf >= MIN_CONF and (None in real or not _inside(c["quad"], full, _rim(W, H))) or \
+                whole_edges >= MIN_CONF and c["ref"]["open"]
+            conf = min(conf, 0.49)
         if not _plausible(c["quad"], min_area, W, H):
             conf = 0.0
         c["conf"] = conf
@@ -1611,6 +2088,30 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         c["score"] = conf * max(c["area"], 1e-6) ** 0.3
         ends = [e for s in c["ref"]["sides"] for e in (s.get("ends") or []) if e is not None]
         c["reach"] = min(ends) if len(ends) >= 6 else 0.0
+    for c in cands:
+        judge(c)
+    # The lens is one for the whole photo: where the sides of the surest find bow, every other side bows with them,
+    # and a faint one (a sheet's edge on rough plaster) is then found only along its bow. So the search is run once
+    # more with that bend taken out, and what it finds is judged like the rest.
+    sure = [c for c in cands if c["conf"] >= MIN_CONF]
+    if sure:
+        lead = max(sure, key=lambda c: c["conf"])
+        k, sb, sa = _lens_fit([sd["pts"] for sd in lead["ref"]["sides"] if sd["support"] >= 0.5], (W / 2.0, H / 2.0),
+                              diag / 2.0)
+        if abs(k) >= 0.03 and _bent(k, sb, sa, (W, H)):
+            more = _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)
+            seen = [j[0] for j in jobs] + [c["quad"] for c in cands]
+            # the outermost is taken in the end, so nothing smaller than the surest is of use
+            more = [e for e in more if _area(e["quad"] / sc) >= 0.97 * _area(lead["quad"]) and
+                    not any(np.abs(e["quad"] / sc - s).max() < 0.003 * diag for s in seen)]
+            with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+                refs = list(pool.map(lambda e: _refine(rgb, e["quad"] / sc, win), more))
+            for e, ref in zip(more, refs):
+                if not any(np.abs(ref["quad"] - c["quad"]).max() < 0.002 * diag for c in cands):
+                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges",
+                                  "coarse": e.get("coarse", False)})
+                    judge(cands[-1])
+
     cands.sort(key=lambda c: -c["score"])
     # Lines of nested rectangles (frame, mat, painting) combine into many well-supported quads, some mixing an
     # inner side with an outer one. The outermost credible one is the object; the bands inside it are read later.
@@ -1622,34 +2123,143 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         top = max(c["conf"] for c in good)
         pool = [c for c in good if c["conf"] >= 0.75 * top]
         if any(c["reach"] >= 0.6 for c in pool):
-            pool = [c for c in pool if c["reach"] >= 0.3]
+            pool = [c for c in pool if c["reach"] >= 0.6]
+        # The coarse look is for sides the fine one cannot see. A find that needed it, with every corner within its
+        # reach (three times its scale) of a find the fine look made alone, shows no other side than that one has:
+        # just outside a sharp edge the coarse look takes the place where its cast shadow fades out for an edge
+        # too, and the outermost would then be the sheet with a strip of its shadow.
+        sharp = [c for c in pool if not c.get("coarse")]
+        pool = [c for c in pool if not c.get("coarse") or
+                not any(np.abs(c["quad"] - f["quad"]).max() < 3 * COARSE / sc for f in sharp)]
         best = max(pool, key=lambda c: c["area"])
-        cands = [best] + [c for c in cands if c is not best]
+        rest = [c for c in cands if c is not best]
+        works = _works(rgb, best, win, judge)
+        if works:
+            # the largest is taken when it is clearly the largest (on the wall: in the photo the nearer one looks
+            # larger); otherwise nothing can tell which one is meant (or whether they are one work with a band of
+            # the wall's colour across it), and they stay together: the find goes on as one work would
+            wall = _hom(best["quad"], [[0, 0], [1, 0], [1, 1], [0, 1]])
+            size = [_area(_apply(wall, c["quad"])) for c in works]
+            most = int(np.argmax(size))
+            rest = [c for c in rest if all(np.abs(c["quad"] - w["quad"]).max() >= 0.003 * diag for w in works)]
+            if works[most]["conf"] >= MIN_CONF and size[most] >= 1.4 * sorted(size)[-2]:
+                works.insert(0, works.pop(most))
+                works[0]["beside"] = len(works)
+                return works + [best] + rest, note      # with the find itself, should it be one work after all
+        cut = _cut_off(best, rest, small, sc)
+        # blurred, by the find's own sides as the warnings judge them: out of focus, or smeared in one direction
+        sw = [v for v in _side_widths(rgb, best["ref"]["sides"], min(1.0, WORK / float(max(W, H)))) if v is not None]
+        soft = len(sw) >= 3 and (min(sw) >= BLUR_FOCUS or max(sw) >= max(BLUR_SHAKE, 2.0 * min(sw)))
+        part = first = None if cut else _sheet_round(small, best["quad"] * sc, soft)
+        if part and not part[3]:
+            # three sides on a painted area's edge and the fourth on something else: a find that shares those three
+            # may have the fourth on the sheet's edge, and then shows the sheet
+            lines, close = [best["quad"][[s, (s + 1) % 4]] for s in part[0]], 0.5 * part[2] / sc
+            shares = [c for c in rest if c["conf"] >= MIN_CONF and
+                      all(np.abs(_off(ab[0], ab[1], c["quad"][[s, (s + 1) % 4]])).max() < close
+                          for s, ab in zip(part[0], lines))]
+            for c in sorted(shares, key=lambda c: -c["area"])[:3]:
+                again = _sheet_round(small, c["quad"] * sc, soft)
+                if again and again[3]:
+                    part = again
+                    break
+        if part:
+            # best is the painted area of a sheet, or lies on it with some sides, and the sheet is the work: a find
+            # on its outline (dropped above because its faint edges do not reach its corners), else that outline
+            # refined and judged like any find. When neither holds, nothing shows where the work ends.
+            q2, close = part[1] / sc, 0.5 * part[2] / sc
+            sheet = [c for c in rest if np.abs(c["quad"] - q2).max() < close]
+            if not any(c["conf"] >= MIN_CONF for c in sheet):
+                ref = _refine(rgb, q2, win)
+                sheet.append({"quad": ref["quad"], "ref": ref, "source": best["source"]})
+                judge(sheet[-1])
+            sheet = max(sheet, key=lambda c: c["conf"])
+            rest = [best] + [c for c in rest if c is not sheet]
+            if not part[3] or sheet["conf"] < MIN_CONF:
+                sheet["conf"] = min(sheet["conf"], 0.49)
+                sheet["margin"] = [("top", "right", "bottom", "left")[s] for s in first[0]]
+                return [sheet] + rest, note
+            best, cut = sheet, _cut_off(sheet, rest, small, sc)
+        cands = [best] + rest
+        if cut and cut[2]:
+            # a sheet's paper margin is part of the work, so the work itself is cut off
+            cut[0]["cut_off"] = cut[1]
+            cands = [cut[0], best] + [c for c in rest if c is not cut[0]]
+        elif cut:
+            best["frame_cut"] = cut[1]      # a frame goes anyway: the picture inside it is all there
+        if works and not cands[0].get("cut_off"):
+            cands[0]["several"] = len(works)            # kept together; the single ones come next
+            cands = cands[:1] + works + cands[1:]
     return cands, note
 
 
-def _evidence(bands, small_lin, mag, outer_small, sc, whole):
+def _evidence(bands, small_lin, sur, sc):
     """Neutral evidence as cells (input px, median linear colour, side faced): paper margin or mat inside the work
-    first, else plain wall or table round it."""
+    first, else plain wall or table round it (sur, from _surround_cells). Returns (cells, kind, witness): with a
+    margin or mat, the wall or table is kept as a second, independent witness of the same light."""
+    if sur is not None:
+        sur = dict(sur, xy=sur["xy"] / sc)
     cells = _cells_from(small_lin, _band_evidence(bands))
     if cells is not None and len(set(cells["side"].tolist())) >= 3:
         cells["xy"] = cells["xy"] / sc
         cells["clipped_sides"] = {s for s, info in enumerate(bands["sides"]) if info.get("clipped_rows", 0) >= 2}
-        return cells, "margin"
-    if whole:
-        return None, "none"
-    sur = _surround_cells(small_lin, mag, outer_small)
-    if sur is not None and sur["share"] >= 0.6:
-        sur["xy"] = sur["xy"] / sc
-        return sur, "surround"
-    return None, "none"
+        cells["mat"] = any(info.get("mat") and info["cells"] for info in bands["sides"])
+        return cells, "margin", sur
+    if sur is not None:
+        return sur, "surround", None
+    return None, "none", None
 
 
-def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn):
+def _witness(wit):
+    """The plain wall or table round the work as a second witness, when the evidence is a margin or mat: it stands
+    under the same light, so a gradient, a cast or a whiteness that it does not share is the reference's own (a
+    pale painting's edge taken for a margin, a cream or grey mat, a light wood frame). Returns (predict(uv) -> log
+    light, sides it was seen on, colour with the light divided out), or None when it is not one evenly lit surface.
+    The light is only known where the wall shows: ask predict about no other side."""
+    if wit is None or len(wit["uv"]) < 24:
+        return None
+    Y = wit["rgb"] @ LUM.astype(np.float64)
+    k = Y > 0.003
+    uv, Y, rgb, side = wit["uv"][k], Y[k], wit["rgb"][k], wit["side"][k]
+    if len(Y) < 24:
+        return None
+    pred, _, s_res, inl = _light_field(uv, np.log(Y), side)
+    seen = [s for s in range(4) if (side[inl] == s).sum() >= 4]
+    # (planks, tiles, things on the wall or a shadow across it: medians still hold, but not cell by cell)
+    if s_res > 0.05 or len(seen) < 3 or (np.abs(np.log(Y) - pred(uv)) > 0.1).mean() > 0.05:
+        return None
+    return pred, seen, np.median(rgb[inl] / np.exp(pred(uv[inl]))[:, None], axis=0)
+
+
+def _astray(uv, dev, side, reach):
+    """How much of the evidence a hard shadow across the work (or a patch of sun) leaves off the smooth field: the
+    share of cells more than 10% off (dev: log light minus the field). The robust fit sets such cells aside, which
+    is right for a thumb's shade or a pencil mark, and for other things that lie along the work: a sheet's margin
+    outside a boundary drawn too tight, the frame's cast shadow, another surface below it. A shadow that crosses the
+    work differs from all of those: it shows on at least two sides, and near the work as well as further off, so the
+    smaller of the two shares counts. reach: half the work's width and height in the coordinates uv."""
+    off = np.abs(dev) > 0.1
+    beside = np.where(side % 2 == 0, np.abs(uv[:, 0]) <= reach[0], np.abs(uv[:, 1]) <= reach[1])
+    if sum(off[beside & (side == s)].mean() > 0.1 for s in range(4) if (beside & (side == s)).any()) < 2:
+        return 0.0
+    away = np.maximum(np.abs(uv[:, 0]) - reach[0], np.abs(uv[:, 1]) - reach[1])
+    far = np.zeros(len(uv), bool)
+    for s in range(4):
+        k = side == s
+        if k.any():
+            far[k] = away[k] > np.median(away[k])
+    return float(min(off[far].mean(), off[~far].mean())) if far.any() else float(off.mean())
+
+
+def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn, wit=None, paint=None):
     """Decide the light field, colour gains and exposure from the evidence (positions uv in work rectangle
-    coordinates; grid_uv covers the work). Returns (field, gains, exposure, light report, colour report); field is
-    (predict(uv) -> log light, its mean over the work) or None."""
+    coordinates; grid_uv covers the work). wit: the wall or table round a margin or mat, a second witness (see
+    _witness). paint(field): linear colours sampled over the painting (no glare), the light divided out. Returns
+    (field, gains, exposure, light report, colour report); field is (predict(uv) -> log light, its mean over the
+    work) or None."""
     LUM64 = LUM.astype(np.float64)
+    wit = _witness(wit) if kind == "margin" else None
+    what = "mat" if evid.get("mat") else "paper margin"
     Y = evid["rgb"] @ LUM64
     hot = evid["clip"] & (Y > 0.003)
     low = (evid["uv"][hot], np.log(Y[hot]))               # clipped paper: the light is at least this bright there
@@ -1674,6 +2284,8 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
             pred, model, s_res, inl = _light_field(xy, np.log(Y), side, top=1, low=low)
             fw = np.exp(pred(grid_uv))
     fe = np.exp(pred(xy))
+    dev = np.log(Y / fe)
+    astray = _astray(xy, dev - np.median(dev[inl]), side, np.abs(grid_uv).max(0) / 0.96)
     rng = float((fw.max() - fw.min()) / fw.mean())
     cov = len(set(side[inl].tolist()))
     vb = _spread(Y[inl])
@@ -1691,10 +2303,27 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
                  "lamp's spot, things on the wall?), so light and colour were left as photographed. Reshoot in "
                  "even, indirect light" % ("margin or mat" if kind == "margin" else "wall or table", 100 * s_res))
         return None, None, None, lrep, crep
+    apart = rel = None
+    if wit is not None:                    # how the wall compares, beside the sides of the work where it shows
+        by = np.isin(side[inl], wit[1])
+        if by.sum() < 8:
+            wit = None
+        else:
+            wall = np.exp(wit[0](xy[inl][by]))
+            apart, rel = _spread(fe[inl][by] / wall), float(np.median(wall / Y[inl][by]))
     if light == "off":
         lrep["why"] = "--light off"
     elif cov < 3:
         lrep["why"] = "evidence on only %d side(s) of the work" % cov
+    elif astray > 0.05:
+        # more than blemishes: the shadow's cells dropped out as outliers, and the rest would get a dome of light
+        # that was never there
+        lrep["why"] = "a smooth correction cannot follow this light (%.0f%% of the %s is more than 10%% off it)" % (
+            100 * astray, "margin or mat" if kind == "margin" else "wall or table")
+        warn("a shadow or a patch of light with a hard edge lies across the work (%.0f%% of the %s round it is "
+             "clearly darker or lighter than the rest); a smooth correction cannot remove it, so the light was left "
+             "as photographed. Reshoot in even, indirect light with nothing casting a shadow"
+             % (100 * astray, "margin or mat" if kind == "margin" else "wall or table"))
     elif rng < need or rng < (6 if strict else 5) * s_res:
         lrep["why"] = "already even (%.0f%% across the work, noise %.1f%%)" % (100 * rng, 100 * s_res)
     elif fw.max() / fw.min() > 4.0:
@@ -1709,6 +2338,17 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         warn("the light has a hard edge or a hot spot (a shadow across the work, a lamp close by) that a smooth "
              "correction cannot follow, so it was left as photographed. Reshoot in even, indirect light with "
              "nothing casting a shadow")
+    elif wit is not None and apart > max(2 * FIELD_MIN, 0.5 * _spread(fe[inl][by])):
+        # the wall right beside it does not show this light: then it is not light but the work's own tones (a pale
+        # painting whose edge passes for a margin), and dividing it out would flatten the painting
+        lrep["why"] = crep["why"] = (
+            "the wall or table round the work does not show the light the %s shows (%.0f%% apart): it may be the "
+            "work's own tones" % (what, 100 * apart))
+        warn("the %s varies by %.0f%% but the wall or table round the work does not vary with it, so this was "
+             "taken as the work's own tones, not as uneven light, and left. If the light on the work really is "
+             "uneven (something shading only the work), reshoot in even, indirect light" % (what, 100 * rng))
+        lrep["own_tones"] = True           # no margin after all: the caller measures against the wall alone
+        return None, None, None, lrep, crep
     else:
         field = (pred, float(fw.mean()))
         lrep.update(applied=True, variation_after=_r(_spread(Y[inl] / fe[inl])))
@@ -1730,10 +2370,32 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
     # Lamps can be very warm (2700 K under a 3500 K balance), shade only mildly cool, so a strongly cool reference
     # is more likely blue paint than blue light; walls are a little less trusted than paper for chroma.
     warm_cap, cool_cap, chroma_cap = (1.0, 0.5, 50) if kind == "margin" else (1.0, 0.5, 45)
+    # A cream mat under a neutral lamp and a white mat under a warm one look the same; the wall round the work
+    # tells them apart when it could itself be white (on the warm-cool axis, not too colourful): light casts both
+    # alike, so only the cast the two share is the light's, and what one has beyond the other is its own tint.
+    cast_all, along_w, tinted = along, None, False
+    if wit is not None:
+        lw = np.log(np.maximum(wit[2], 1e-6))
+        cw = np.array([lw[0] - lw[1], lw[2] - lw[1]])
+        aw, pw = float(cw @ WARM), float(cw @ np.array([-WARM[1], WARM[0]]))
+        if abs(pw) <= max(0.04, 0.35 * abs(aw)) and -cool_cap <= aw <= warm_cap and _chroma(unit(wit[2])) <= 45 \
+                and rel >= LIGHT_WALL:
+            along_w = aw
+            crep["warm_cool_wall"] = _r(aw)
+            if abs(along - aw) > max(0.06, 0.25 * abs(along)) and (along * aw <= 0 or abs(aw) < abs(along)):
+                along, tinted = 0.0 if along * aw <= 0 else aw, True
     if color == "off":
         crep["why"] = "--color off"
     elif strict and not (field is not None or camera_photo):
         crep["why"] = "evenly lit and no camera data: may be a scan, whose paper keeps its own tint"
+    elif abs(along) < 0.05 and tinted:
+        crep["why"] = ("the %s is %s than the wall or table round it under the same light (warm-cool %+.2f against "
+                       "%+.2f): its own tint, not a lamp or shade cast" % (
+                           what, "warmer" if cast_all > along_w else "cooler", cast_all, along_w))
+        warn("the %s is %s than the wall or table round the work, so it was taken as tinted (cream, beige, wood, "
+             "pale blue), not as white under a coloured lamp, and the colours were left as photographed. If it is "
+             "the wall that is tinted and the %s really white, the cast is still in the picture"
+             % (what, "warmer" if cast_all > along_w else "cooler", what))
     elif abs(along) < 0.05:
         crep["why"] = "already neutral"
     elif abs(perp) > max(0.04, 0.35 * abs(along)):
@@ -1746,12 +2408,35 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         corr = along * WARM                        # only along the axis: a tint of the material itself stays
         g = np.array([math.exp(-corr[0]), 1.0, math.exp(-corr[1])])
         gains = np.clip(g / float(g @ LUM64), 0.5, 2.5)
+        # No paint reflects more than all the light: if removing the cast pushes part of the painting past white
+        # (pixels that were not clipped in the photo), the lamp was not that coloured, so the reference has a tint of
+        # its own (a beige wall, a cream mat) and is no measure of the light at all.
+        v = paint(field) if paint is not None else None
+        past = float((((v * gains).max(1) > 1.0) & (v.max(1) < 0.95)).mean()) if v is not None and len(v) else 0.0
+        if past > 0.01:
+            it = what if kind == "margin" else "wall or table"
+            tone = "warm" if along > 0 else "cool"
+            gains, tinted = None, True
+            crep["why"] = ("removing the %s cast the %s shows would push %.0f%% of the painting past white: the %s is "
+                           "tinted, not the light" % (tone, it, 100 * past, it))
+            warn("removing the %s cast that the %s shows would push %.0f%% of the painting past white, which no paint "
+                 "under such a lamp could be, so the %s is taken as tinted itself (cream, beige, pale blue) and the "
+                 "colours were left as photographed" % (tone, it, 100 * past, it))
+    if gains is not None:
         crep.update(applied=True, gains=[_r(v) for v in gains], cast_after=_r(_chroma(unit(ref * gains)), 1))
+        if tinted:
+            warn("the %s is %s than the wall or table round the work (warm-cool %+.2f against %+.2f), so only the "
+                 "cast the two share was removed and the rest was taken as the %s's own tint"
+                 % (what, "warmer" if cast_all > along_w else "cooler", cast_all, along_w, what))
+        elif evid.get("mat") and along_w is None:
+            # (a sheet's own margin is taken as white paper, as nearly all is: the note says so, no warning)
+            warn("the colour was balanced on the mat alone, with no plain, light wall to confirm it; if the mat is "
+                 "cream or tinted rather than white, rerun with --color off")
         if gains.max() > 1.8:
             warn("the light was very %s: one colour channel was boosted x%.1f, so its noise may show. Daylight "
                  "from a window gives a cleaner photo" % ("warm" if along > 0 else "cool", gains.max()))
     expo = None
-    if kind == "margin" and (not strict or field is not None):
+    if kind == "margin" and light != "off" and (not strict or field is not None):
         lvl = Y[inl] * (field[1] / fe[inl] if field is not None else 1.0)
         level = float(np.median(lvl)) * (float((ref * gains) @ LUM64) / float(ref @ LUM64) if gains is not None
                                          else 1.0)
@@ -1759,6 +2444,36 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         if level >= 0.3 and top < 0.95:            # a light reference, not already clipped
             e = float(np.clip(PAPER_WHITE / level, 0.8, 1.6))
             expo = e if abs(e - 1) >= 0.03 else None
+        if expo is not None and expo > 1:
+            # Brightening the reference to paper white is right only if it is white. A grey mat and a white mat in
+            # a dark photo look the same, so a mat needs the wall to agree: white to light grey walls reflect 0.5 to
+            # 1.1 times what a white mat does, and beside a grey mat such a wall would have to be a dark grey one.
+            # Without that it is raised only as far as its own brightest channel stood in the photo: removing a cast
+            # should not dim the white the camera recorded, and no more is known. A wall clearly lighter than the
+            # reference says it is not white, and so does a tint of its own.
+            why = None
+            if wit is not None and rel > 1.15:
+                why = "the wall or table round the work is lighter than the %s (x%.2f), which is then not white" % (
+                    what, rel)
+            elif tinted:
+                why = "the %s has a tint of its own, so it is not white paper" % what
+            elif evid.get("mat") and along_w is None:
+                own = float(np.median(rgb[inl].max(1) / Y[inl])) if gains is not None else 1.0
+                if expo >= 1.25 * own:
+                    warn("the mat is darker than white paper would be (it would take x%.2f to make it white) and "
+                         "nothing else in the photo shows whether it is a grey mat or a white one in a dark photo, "
+                         "so the brightness was %s" % (expo, "left as photographed" if own < 1.03 else
+                                                       "raised only x%.2f, as far as the mat's own brightest "
+                                                       "colour channel stood" % own))
+                if own < min(expo, 1.03):
+                    why = "nothing shows whether the mat is white in a dark photo or grey"
+                elif own < expo:
+                    lrep["exposure_why"] = ("raised only as far as the mat's own brightest colour channel stood: "
+                                            "nothing shows whether the mat is white in a dark photo or grey")
+                expo = min(expo, own)
+            if why:
+                lrep["exposure_why"] = why
+                expo = None
     return field, gains, expo, lrep, crep
 
 
@@ -1768,11 +2483,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     4 nothing to correct or no boundary found with confidence (nothing written). max_side caps the output's longer
     side (0: no cap); the output is never upsampled beyond the work's own detail in the photo."""
     t0 = time.time()
-    pix, _ = io.load_image(photo)
-    alpha = pix[..., 3] if pix.shape[-1] == 4 else None
-    translucent = alpha is not None and bool((alpha < 0.999).any())
-    rgb = _u8(pix[..., :3])            # the decoded 8-bit levels again: a quarter of the memory of floats
-    del pix, alpha
+    pix, _ = io.load_u8(photo)         # 8-bit levels: a quarter of the memory of floats
+    translucent = pix.shape[-1] == 4 and bool((pix[..., 3] < 255).any())
+    rgb = pix[..., :3].copy() if pix.shape[-1] == 4 else pix
+    del pix
     H, W = rgb.shape[:2]
     cam = camera(photo, (W, H))
     rep = {"changed": False, "written": None, "review": None, "size_in": [W, H], "size_out": None,
@@ -1806,12 +2520,16 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     cands, vis_note = _boundary(photo, rgb, small, sc, maps, corners, cam["camera_photo"])
     if vis_note:
         rep["vision"] = vis_note
-    best = cands[0] if cands and cands[0]["conf"] >= MIN_CONF else None
+    lead = cands[0] if cands else {"conf": 0.0}
+    cut, margin = lead.get("cut_off"), lead.get("margin")              # found, but not to crop to
+    works = lead.get("several") or lead.get("beside") or 0
+    best = lead if lead["conf"] >= MIN_CONF else None
     flat = False
-    if best is not None and best["source"] != "given" and not cam["camera_photo"] and _square_on(best["quad"]):
-        flat, best = True, None
+    if (best or cut or margin) and lead["source"] != "given" and not cam["camera_photo"] and \
+            _square_on(lead["quad"]):
+        flat, best, cut, margin = True, None, None, None
     rep["alternatives"] = [{"corners": [[_r(x, 1), _r(y, 1)] for x, y in c["quad"]], "source": c["source"],
-                            "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):4]]
+                            "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):max(4, works + 1)]]
     found = best
     whole = best is None or (best["source"] != "given" and
                              np.abs(best["quad"] - full).max() <= max(3.0, 0.006 * min(W, H)))
@@ -1821,7 +2539,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
 
     # ---- 2. frame, mat or paper margin
     asp0 = sum(_sides(outer)[0::2]) / max(1e-9, sum(_sides(outer)[1::2]))
-    bands = _bands(small, outer * sc, asp0, whole)
+    small_lin = _lin_f(small).astype(np.float32)
+    sur = None if whole else _surround_cells(small_lin, maps[0], outer * sc)
+    sur = sur if sur is not None and sur["share"] >= 0.6 else None
+    bands = _bands(small, outer * sc, asp0, whole, None if sur is None else np.median(sur["rgb"], axis=0))
     bs = bands["sides"]
     dims = (bands["size"][1], bands["size"][0])
     # A band of material that goes all round, ending at a straight edge on at least three sides (the fourth edge
@@ -1851,8 +2572,20 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             rep["frame"].update(found=True, removed=True)
 
     # ---- 3. evidence for light and colour
-    small_lin = _lin_f(small).astype(np.float32)
-    evid, kind = _evidence(bands, small_lin, maps[0], outer * sc, sc, whole)
+    evid, kind, wit = _evidence(bands, small_lin, sur, sc)
+    unsure = None
+    if whole and found is None:
+        # a likely work inside the photo, not found surely enough to crop: then the even border is the wall, not the
+        # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
+        if cam["camera_photo"]:
+            unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
+        if unsure or cut or margin:
+            evid, kind, wit = None, "none", None
+    walled = whole and found is None and evid is not None and _whole_frame(cam, W, H)
+    if walled:
+        # no boundary at all in a whole camera frame: the plain border is the wall or table, and the work somewhere
+        # inside it was not found; correcting the photo by it would hand back the wall, recoloured, as the work
+        evid, kind, wit = None, "none", None
 
     # ---- 4. lens
     k1 = 0.0
@@ -1861,8 +2594,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         k, sb, sa = _lens_fit(pts_sides, c0, R0)
         if sb is not None:
             rep["lens"].update(k1=_r(k, 4), straightness_px_before=_r(sb, 2), straightness_px_after=_r(sb, 2))
-            px_work = max(W, H) / float(WORK)          # input px per working px
-            if sb - sa > 0.1 * px_work and sa < 0.75 * sb and abs(k) < 0.29:
+            if _bent(k, sb, sa, (W, H)):
                 k1 = k
                 rep["lens"].update(applied=True, straightness_px_after=_r(sa, 2))
     sides_art = (inner_ref or best.get("ref") or {}).get("sides")
@@ -1873,6 +2605,18 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if best["source"] is not None:
         rep["quad"] = {"corners": [[_r(x, 1), _r(y, 1)] for x, y in art_photo], "source": best["source"],
                        "confidence": _r(best["conf"])}
+        if best.get("several"):
+            warn("%d works seem to hang side by side in the photo, about equal in size, so nothing tells which one "
+                 "is meant: they were kept together in one picture. If only one of them is the work, pass its corners "
+                 "as --corners: the first %d of the alternatives are the single works, in the order they hang" %
+                 (best["several"], best["several"]))
+        if best.get("beside"):
+            warn("%d works are in the photo side by side (or one work with a band of the wall's colour across it); "
+                 "the largest was taken. If another is meant, or they are one work, pass its corners as --corners: "
+                 "alternatives lists the others, then the outline round them all" % best["beside"])
+        if best.get("frame_cut"):
+            warn("the frame or mat round the work is cut off by the photo at the %s; the picture inside it was taken. "
+                 "If that is only a part of the work, reshoot with all of it in view" % " and ".join(best["frame_cut"]))
         if best.get("blind_side"):
             warn("the %s edge of the work is not visible in the photo (glare, shadow or a background as light as "
                  "the paper); Apple Vision placed it. Check that side on the review sheet, or reshoot against a "
@@ -1949,25 +2693,44 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         ok = np.isfinite(uv).all(1)
         evid = dict(evid, uv=uv[ok], xy=evid["xy"][ok], rgb=evid["rgb"][ok], side=evid["side"][ok],
                     clip=evid["clip"][ok])
+        if wit is not None:
+            uvw = to_out(wit["xy"])
+            okw = np.isfinite(uvw).all(1)
+            wit = dict(wit, uv=uvw[okw], xy=wit["xy"][okw], rgb=wit["rgb"][okw], side=wit["side"][okw],
+                       clip=wit["clip"][okw])
         gu, gv = np.meshgrid(np.linspace(0.02, 0.98, 24) * Wo, np.linspace(0.02, 0.98, 24) * Ho)
         guv = np.c_[(gu.ravel() - Wo / 2.0) / half, (gv.ravel() - Ho / 2.0) / half]
-        field, gains, expo, lrep, crep = _light_colour(evid, kind, guv, light, color, whole, cam["camera_photo"],
-                                                       warn)
-        rep["light"], rep["color"] = lrep, crep
-        if expo is not None:          # never push the painting's own lightest paint into white
-            yy, xx = np.nonzero(io.poly_mask(small.shape, art_photo * sc))
-            step = max(1, len(yy) // 40000)
-            yy, xx = yy[::step], xx[::step]
+        yy, xx = np.nonzero(io.poly_mask(small.shape, art_photo * sc))
+        step = max(1, len(yy) // 40000)
+        yy, xx = yy[::step], xx[::step]
+
+        def paint(field):
+            """The painting's own colours (linear, sampled over the work), the light divided out."""
             v = small_lin[yy, xx]
-            if len(v):
-                mul = (gains if gains is not None else np.ones(3))
-                if field is not None:
-                    uvp = np.nan_to_num(to_out(np.c_[xx + 0.5, yy + 0.5] / sc))
-                    v = v / (np.exp(field[0](uvp)) / field[1])[:, None]
-                top_v = float(np.percentile((v * mul).max(1), 99.9))
-                if top_v * expo > 0.995:
-                    expo = max(1.0, 0.995 / max(top_v, 1e-6)) if expo > 1 else expo
-                    expo = None if abs(expo - 1) < 0.03 else expo
+            if len(v) and field is not None:
+                v = v / (np.exp(field[0](np.nan_to_num(to_out(np.c_[xx + 0.5, yy + 0.5] / sc)))) / field[1])[:, None]
+            return v
+
+        # glare is no paint, and its soft rim round a clipped core may well be whiter than the light on the paper
+        core = ndi.binary_opening(small_lin.max(2) >= 0.95)
+        rim = 0.03 * math.sqrt(_area(art_photo)) * sc
+        clean = ndi.distance_transform_edt(~core)[yy, xx] > rim if core.any() else slice(None)
+
+        def decide(evid, kind, wit=None):
+            return _light_colour(evid, kind, guv, light, color, whole, cam["camera_photo"], warn, wit,
+                                 lambda field: paint(field)[clean])
+        field, gains, expo, lrep, crep = decide(evid, kind, wit)
+        if lrep.get("own_tones"):     # what passed for a margin is the work itself: the wall is the evidence
+            evid, kind = wit, "surround"
+            field, gains, expo, lrep, crep = decide(evid, kind)
+        rep["light"], rep["color"] = lrep, crep
+        v = paint(field) if expo is not None else ()
+        if expo is not None and len(v):         # never push the painting's own lightest paint into white
+            mul = (gains if gains is not None else np.ones(3))
+            top_v = float(np.percentile((v * mul).max(1), 99.9))
+            if top_v * expo > 0.995:
+                expo = max(1.0, 0.995 / max(top_v, 1e-6)) if expo > 1 else expo
+                expo = None if abs(expo - 1) < 0.03 else expo
     else:
         why = "no neutral paper margin, mat or plain wall to measure against" if not whole else \
             "no paper margin to measure against"
@@ -1980,7 +2743,31 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                            "--corners to crop it anyway")
         if whole and found is None:
             hint = ""
-            for c in (cands[:3] if cam["camera_photo"] else []):     # a flat picture's painted lines are no hint
+            if cut:
+                hint = (" The work seems to be cut off by the photo: alternatives[0] is what shows of it, "
+                        "alternatives[1] the rectangle inside it.")
+                warn("the work seems to be cut off by the photo: its edges run on to the border of the photo past "
+                     "the %s of the rectangle inside them, so that rectangle is only a part of it (its painted area, "
+                     "or the picture in its mat). Reshoot with the whole work and a little wall or table round it, "
+                     "or pass the corners of the second of the alternatives if that part is what you want" %
+                     " and ".join(cut))
+            elif margin:
+                hint = (" The rectangle found seems to be only a part of the work: alternatives[0] is the sheet as far "
+                        "as it shows, alternatives[1] that rectangle.")
+                warn("the rectangle found seems to be only a part of the work: plain paper like a sheet's margin goes "
+                     "on past %s, and the sheet's own edge was not found surely there, so nothing was corrected. "
+                     "Look at the first two alternatives (the sheet as far as it shows, then the rectangle found) and "
+                     "pass the right one as --corners, or reshoot against a background darker than the paper" %
+                     ("its " + " and ".join(margin) if len(margin) < 4 else "all four of its sides"))
+            elif walled:
+                hint = (" The photo has a plain border all round, which in a whole camera frame is the wall or table, "
+                        "not the work's own margin, so light and colour were not measured against it. If the sheet "
+                        "does fill the photo, pass the photo's own four corners as --corners.")
+                warn("the work was not found in the photo, so nothing was corrected: the plain border all round is "
+                     "taken as wall or table, not as the work's own paper margin. Pass the work's corners with "
+                     "--corners (the photo's own four corners if the sheet fills it)")
+            # a flat picture's painted lines are no hint
+            for c in (cands[:3] if cam["camera_photo"] and not (cut or margin) else []):
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
                 out_ = (q_[:, 0] < 2) | (q_[:, 0] > W - 2) | (q_[:, 1] < 2) | (q_[:, 1] > H - 2)
@@ -1998,6 +2785,11 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                          "one%s. Reshoot with the whole work and a little wall or table round it" % (
                              side, " (a corner lies outside the photo)" if out_.any() else ""))
                     break
+            if unsure and not hint:             # nothing better to say about it
+                hint = (" A likely boundary was found, but not surely enough to crop to: if alternatives[0] fits the "
+                        "work, pass its corners.")
+                warn("the work's boundary was found only faintly, so nothing was corrected; check the first of the "
+                     "alternatives and pass it as --corners if it fits")
             if cam["camera_photo"]:
                 # the photo itself may be why no boundary was found
                 ew = [v for v in _edge_widths(rgb, full, min(1.0, WORK / float(max(W, H)))) if v is not None]
@@ -2008,7 +2800,9 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             return done(4, "no artwork boundary found with confidence: kept as it is.%s If this is a photo of a "
                            "painting, pass --corners \"x,y;x,y;x,y;x,y\" (top-left, top-right, bottom-right, "
                            "bottom-left), or reshoot with some wall or table showing round it" % hint)
-        return done(4, "the artwork fills the whole picture and its light is even: nothing to correct")
+        return done(4, "the artwork fills the whole picture and its light is even: nothing to correct" if evid is not None
+                    else "the artwork fills the whole picture and has no plain paper margin all round to measure its "
+                         "light and colour by: kept as it is")
 
     # ---- 7. resample and correct, in linear light, at most max_side px on the longer side
     gl = np.ones(3, np.float32) if gains is None else gains.astype(np.float32)
@@ -2031,9 +2825,11 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         s_cap = max_side / float(max(Wo, Ho))
         Wr, Hr = max(8, int(round(Wo * s_cap))), max(8, int(round(Ho * s_cap)))
         wi, hi = max(2, int(round((x1 - x0) * s_cap))), max(2, int(round((y1 - y0) * s_cap)))
-        lin_in = np.dstack([np.asarray(Image.fromarray(_to_lin(np.ascontiguousarray(crop[..., ch]))).resize(
-            (wi, hi), Image.LANCZOS), np.float32) for ch in range(3)])
-        np.clip(lin_in, 0, None, out=lin_in)
+
+        def plane(ch):
+            lin = np.array(Image.fromarray(_to_lin(np.ascontiguousarray(crop[..., ch]))).resize(
+                (wi, hi), Image.LANCZOS), np.float32)
+            return np.clip(lin, 0, None, out=lin)
         sx, sy = wi / float(x1 - x0), hi / float(y1 - y0)
         Hinv = np.diag([sx, sy, 1.0]) @ Hinv @ np.diag([Wo / float(Wr), Ho / float(Hr), 1.0])
         cw, Rw = (c0[0] * sx, c0[1] * sy), R0 * math.sqrt(sx * sy)
@@ -2041,18 +2837,17 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         Wo, Ho = Wr, Hr
         rep["perspective"]["capped"] = max_side
     else:
-        lin_in = _to_lin(crop)
-    del crop
+        def plane(ch):
+            return _to_lin(crop[..., ch])
     if grid is not None:
         Mx = _lerp_weights(np.arange(Wo) + 0.5, grid.shape[1], Wo).T.copy()
         My = _lerp_weights(np.arange(Ho) + 0.5, grid.shape[0], Ho)
 
-    def post(chunk, y0_):
+    def post(chunk, y0_, ch):
         if grid is not None:
-            chunk *= ((My[y0_:y0_ + len(chunk)] @ grid) @ Mx)[..., None]
-        chunk *= mul
-    res_lin, valid = _warp(lin_in, Hinv, (Wo, Ho), k1, cw, Rw, post=post, offset=off, photo_size=psize)
-    del lin_in
+            chunk *= (My[y0_:y0_ + len(chunk)] @ grid) @ Mx
+        chunk *= mul[ch]
+    a8, valid, over = _warp(plane, Hinv, (Wo, Ho), k1, cw, Rw, post=post, offset=off, photo_size=psize)
     # how sharp the work's boundary is, at the working size (prepare's 1600 px): working px per photo px is the
     # output's own scale (its nearest part keeps the photo's pixels, times the cap) times the working reduction
     work_frac = min(1.0, WORK / float(max(Wo, Ho)))
@@ -2063,12 +2858,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     trim = int(np.clip(round(1 + 0.6 * (float(np.median(known)) / work_frac if known else 1.0)), 1, 4)) \
         if not identity else 0
     if trim and min(Wo, Ho) > 8 * trim:
-        res_lin, valid = res_lin[trim:-trim, trim:-trim], valid[trim:-trim, trim:-trim]
+        a8, valid, over = (m[trim:-trim, trim:-trim] for m in (a8, valid, over))
     else:
         trim = 0
-    clipped = float((res_lin.max(-1) > 1.0).mean())
-    a8 = _to_srgb8(res_lin)
-    del res_lin
+    clipped = float(over.mean())
     Ho2, Wo2 = a8.shape[:2]
     if out is not None:
         if not out.lower().endswith(".png"):
@@ -2199,9 +2992,15 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     elif light != "off":
         notes.append("light left as photographed (%s)" % (rep["light"].get("why") or "no neutral evidence"))
     if gains is not None:
-        notes.append("colour cast removed against the %s" % kind)
+        notes.append("colour cast removed against the %s%s" % (
+            kind, ", taken as white paper (if it is cream, rerun with --color off)"
+            if kind == "margin" and not evid.get("mat") and "warm_cool_wall" not in rep["color"] else ""))
     elif color != "off":
         notes.append("colour left as photographed (%s)" % (rep["color"].get("why") or "no neutral evidence"))
-    if expo is not None:
+    if expo is not None and rep["light"].get("exposure_why"):
+        notes.append("exposure x%.2f (%s)" % (expo, rep["light"]["exposure_why"]))
+    elif expo is not None:
         notes.append("exposure x%.2f so the %s is paper white" % (expo, kind))
+    elif rep["light"].get("exposure_why"):
+        notes.append("brightness left as photographed (%s)" % rep["light"]["exposure_why"])
     return done(0, "; ".join(notes) + ". Check the review sheet before animating.")

@@ -5,6 +5,7 @@ also preserves straight alpha (H x W x 4). Only numpy, scipy and Pillow
 are needed. On macOS, formats Pillow cannot decode (HEIC/HEIF, AVIF, JPEG XL,
 camera RAW) are first converted with Apple ImageIO (scripts/macos/lpconvert.swift).
 """
+import contextlib
 import hashlib
 import io as _bytes
 import os
@@ -28,7 +29,24 @@ Image.MAX_IMAGE_PIXELS = None
 _NO_DECODER = re.compile(r"no codec available|decoder \S+ not available", re.I)
 
 
+@contextlib.contextmanager
+def decoding(path):
+    """Marks what fails in here as a failure to decode the picture at path. Only then may a message call the file
+    damaged: opening it again later proves nothing, as Pillow alone cannot open what ImageIO has read (HEIC, RAW)."""
+    try:
+        yield
+    except Exception as exc:
+        exc.undecoded = path        # the outermost one stays: the person's file, not the copy ImageIO made of it
+        raise
+
+
 def normalized_image(path):
+    """The picture at path as every tool sees it; see _normalized."""
+    with decoding(path):
+        return _normalized(path)
+
+
+def _normalized(path):
     """Decode, orient, and convert embedded colour profiles to sRGB.
 
     Keep alpha separate from the colour transform. Untagged images are
@@ -56,7 +74,12 @@ def normalized_image(path):
             if not _NO_DECODER.search(str(exc)):
                 raise
             return _via_imageio(path, exc)
-        im = ImageOps.exif_transpose(source)
+        # Every step below makes another full-size picture (195 MB for a 48 MP photo), so none is made without need
+        # and each is let go as soon as the next exists.
+        im = source
+        if source.getexif().get(0x0112, 1) != 1:
+            im = ImageOps.exif_transpose(source)
+            source.close()
         profile = im.info.get("icc_profile")
         has_alpha = "A" in im.getbands() or "transparency" in im.info
         if source.format == "PNG" and "transparency" in im.info and im.mode != "P":
@@ -78,12 +101,26 @@ def normalized_image(path):
                     renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
             except Exception as exc:
                 raise ValueError("cannot normalize embedded ICC profile for %s: %s" % (path, exc)) from exc
-        else:
+        elif colour.mode != "RGB":
             colour = colour.convert("RGB")
+        del im
         if alpha is not None:
             colour.putalpha(alpha)
-        # frombytes deliberately removes EXIF, ICC and incidental source info.
-        return Image.frombytes(colour.mode, colour.size, colour.tobytes())
+        # A new picture that takes over the pixels alone deliberately leaves EXIF, ICC and incidental source info behind.
+        clean = Image.new(colour.mode, colour.size)
+        clean.paste(colour)
+        return clean
+
+
+def _pixels(im, rows=256):
+    """np.asarray(im), filled a block of rows at a time: Pillow's own way holds the whole picture three times over."""
+    out = None
+    for y in range(0, im.height, rows):
+        part = np.asarray(im.crop((0, y, im.width, min(im.height, y + rows))))
+        if out is None:
+            out = np.empty((im.height,) + part.shape[1:], part.dtype)
+        out[y:y + rows] = part
+    return out
 
 
 def _key_alpha(im, path):
@@ -318,8 +355,8 @@ def swift_helper(stem):
     return exe, None
 
 
-def load_image(path, max_side=None):
-    """Return normalized RGB/RGBA float32 pixels and scale; never flatten alpha.
+def load_u8(path, max_side=None):
+    """Return normalized RGB/RGBA 8-bit pixels and scale; never flatten alpha.
 
     path may also be an image normalized_image already returned, so a caller that
     needs the full size too decodes a HEIC or RAW (an ImageIO run) only once.
@@ -330,7 +367,13 @@ def load_image(path, max_side=None):
         scale = max_side / float(max(im.size))
         size = (max(1, int(round(im.size[0] * scale))), max(1, int(round(im.size[1] * scale))))
         im = im.resize(size, Image.LANCZOS)
-    return np.asarray(im, dtype=np.float32) / 255.0, scale
+    return _pixels(im), scale
+
+
+def load_image(path, max_side=None):
+    """load_u8 as float32 in 0..1, four times the memory: for work that computes on the pixels."""
+    pixels, scale = load_u8(path, max_side)
+    return pixels.astype(np.float32) / 255.0, scale
 
 
 def load_rgb(path, max_side=None):
@@ -358,6 +401,12 @@ def to_pil(a):
     if a.shape[2] == 4:
         return Image.fromarray(to_u8(a))
     return Image.fromarray(to_u8(a))
+
+
+def writes_webp():
+    """Whether this Pillow can write WebP: one built without libwebp cannot."""
+    Image.init()
+    return "WEBP" in Image.SAVE
 
 
 def save_image(a, path, quality=92):
@@ -488,16 +537,41 @@ def stroke_mask(shape, pts, width):
     return np.asarray(im) > 127
 
 
+def support(mask, pad=0):
+    """Slices of the mask's bounding box grown by `pad` px (clamped), or None if empty."""
+    rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+    if len(rows) == 0:
+        return None
+    H, W = mask.shape
+    return (slice(max(0, rows[0] - pad), min(H, rows[-1] + 1 + pad)),
+            slice(max(0, cols[0] - pad), min(W, cols[-1] + 1 + pad)))
+
+
 def dilate(mask, r):
     if r <= 0:
         return mask.copy()
-    return ndi.distance_transform_edt(~mask) <= r
+    # The distance transform only needs the set pixels plus r around them;
+    # nothing further out can be within r. Same result, far less work on
+    # small masks in big pictures.
+    box = support(mask, int(np.ceil(r)) + 1)
+    if box is None:
+        return ndi.distance_transform_edt(~mask) <= r
+    out = np.zeros(mask.shape, dtype=bool)
+    out[box] = ndi.distance_transform_edt(~mask[box]) <= r
+    return out
 
 
 def erode(mask, r):
     if r <= 0:
         return mask.copy()
-    return ndi.distance_transform_edt(mask) > r
+    # Every pixel outside the bounding box is unset, so a one-pixel unset ring
+    # around it is always at least as near as anything beyond: exact.
+    box = support(mask, 1)
+    if box is None:
+        return ndi.distance_transform_edt(mask) > r
+    out = np.zeros(mask.shape, dtype=bool)
+    out[box] = ndi.distance_transform_edt(mask[box]) > r
+    return out
 
 
 def bbox(mask, pad=0, shape=None):

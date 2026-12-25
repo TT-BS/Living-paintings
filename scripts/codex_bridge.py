@@ -28,6 +28,10 @@ import sys
 import tempfile
 import unicodedata
 
+sys.dont_write_bytecode = True  # the skill folder may be shared or read-only
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from lp import errors  # noqa: E402  (standard library only)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 HOME = os.path.expanduser("~")
 APP_CODEX = ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
@@ -43,6 +47,11 @@ def _j(o):
 def die(msg, code=2):
     sys.stderr.write("codex_bridge: %s\n" % msg)
     sys.exit(code)
+
+
+class _Parser(errors.Parser):
+    def refuse(self, msg):
+        die(msg)
 
 
 def tilde(p):
@@ -286,8 +295,9 @@ def stage(out, frames):
 def cmd_review(a):
     frames = [os.path.abspath(os.path.expanduser(f)) for f in a.frames]
     for f in frames:
-        if not os.path.isfile(f):
-            die("no such frame: %s" % f)
+        why = errors.picture_problem(f)
+        if why:
+            die(why)
         if os.path.splitext(f)[1].lower() not in IMAGE_EXT:
             die("not an image codex can attach (%s): %s" % (", ".join(IMAGE_EXT), f))
     checklist = os.path.abspath(os.path.expanduser(a.checklist or os.path.join(ROOT, "references", "checking.md")))
@@ -395,7 +405,7 @@ def cmd_review(a):
         print(_j(info))
         return 0
     if not codex:
-        die("codex not found; set LIVING_PICTURE_CODEX", 2)
+        die("codex not found, so nothing was sent; install Codex or set LIVING_PICTURE_CODEX", 2)
     verdict_path = os.path.join(out, "verdict.json")
     if os.path.exists(verdict_path):
         os.remove(verdict_path)
@@ -510,7 +520,7 @@ def cmd_plate(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = _Parser(prog="living-picture codex", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("review", help="independent review of rendered frames by Codex (dry run unless --consent-upload)")
     p.add_argument("frames", nargs="+", help="rendered frames or sheets (png, jpg, webp)")
@@ -535,4 +545,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        die("stopped", 130)
+    except OSError as e:  # a folder that cannot be written, a full disk
+        die(errors.plain(e))

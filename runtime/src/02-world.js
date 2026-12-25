@@ -49,8 +49,8 @@ LP.Wind.prototype.step = function (t) {
   this.gusts = this.gusts.filter(function (g) { return t - g.t0 < g.length + 4 + 2.2 * W / g.speed; });
   this.puffs = this.puffs.filter(function (p) { return t - p.t0 < 3; });
 };
-/* wind vector at a point: [x, y], length is strength (about 0..1.3) */
-LP.Wind.prototype.at = function (x, y) {
+/* wind vector at a point: [x, y], length is strength (about 0..1.3); `out`, if given, is filled and returned */
+LP.Wind.prototype.at = function (x, y, out) {
   var t = this.t, W = this.size[0];
   var b = this.breeze * (0.55 + 0.9 * LP.noise2(t * 0.23 + x / W * 0.8, y / W * 0.8 + 3.1));
   var wx = this.dir[0] * b, wy = this.dir[1] * b;
@@ -76,7 +76,8 @@ LP.Wind.prototype.at = function (x, y) {
     var k = Math.exp(-(dx * dx + dy * dy) / (2 * p.r * p.r)) * LP.smooth(0, 0.15, age) * (1 - LP.smooth(0.5, 2.6, age)) * p.strength;
     wx += p.dir[0] * k; wy += p.dir[1] * k;
   }
-  return [wx, wy];
+  if (!out) return [wx, wy];
+  out[0] = wx; out[1] = wy; return out;
 };
 
 /* ---------- channels: named values that describe what something is doing ---------- */
@@ -126,7 +127,7 @@ LP.Channels.prototype.step = function (t, dt) {
         if (near && !st.near) fireNow = true;
         st.near = near;
       }
-      if (fireNow && t - st.t0 > (d.refractory || 1.5)) this.fire(c.name);
+      if (fireNow && t - st.t0 > LP.or(d.refractory, 1.5)) this.fire(c.name);
     }
     switch (c.type) {
       case 'wander':                     // go somewhere, settle, stay a while, go again (or come home)
@@ -141,17 +142,17 @@ LP.Channels.prototype.step = function (t, dt) {
         if (d.when) {
           var w = this.world.wind.at(d.when.at[0], d.when.at[1]), ws = Math.hypot(w[0], w[1]);
           var above = ws > (d.when.wind || 0.45);
-          if (above && !st.above && t - st.t0 > (d.refractory || 1.5)) { st.t0 = t + (d.delay || 0); st.amp = rng.pick(d.amp || 1) * (d.sign === 'random' && rng() < 0.5 ? -1 : 1); st.left = d.repeat ? Math.floor(rng.pick(d.repeat)) : 0; }
+          if (above && !st.above && t - st.t0 > LP.or(d.refractory, 1.5)) { st.t0 = t + (d.delay || 0); st.amp = rng.pick(LP.or(d.amp, 1)) * (d.sign === 'random' && rng() < 0.5 ? -1 : 1); st.left = d.repeat ? Math.floor(rng.pick(d.repeat)) : 0; }
           st.above = above;
         } else if (t >= st.next && (d.every || !d.on)) {
-          st.t0 = t; st.amp = rng.pick(d.amp || 1) * (d.sign === 'random' && rng() < 0.5 ? -1 : 1);
+          st.t0 = t; st.amp = rng.pick(LP.or(d.amp, 1)) * (d.sign === 'random' && rng() < 0.5 ? -1 : 1);
           st.next = t + rng.gap(d.every || [4, 10], st);
           st.left = d.repeat ? Math.floor(rng.pick(d.repeat)) : 0;
         }
-        var a = d.attack || 0.08, h = d.hold || 0.05, rl = d.release || 0.3, e = t - st.t0;
+        var a = LP.or(d.attack, 0.08), h = LP.or(d.hold, 0.05), rl = LP.or(d.release, 0.3), e = t - st.t0;
         if (e >= 0 && e < a + h + rl) {
           v = st.amp * (e < a ? LP.ease(e / a) : (e < a + h ? 1 : 1 - LP.ease((e - a - h) / rl)));
-        } else if (st.left > 0 && e >= a + h + rl + (d.gap || 0.08)) { st.left--; st.t0 = t; }
+        } else if (st.left > 0 && e >= a + h + rl + LP.or(d.gap, 0.08)) { st.left--; st.t0 = t; }
         break;
       case 'blink': {                    // 0 open .. 1 closed; quick down, slower up
         var src = d['with'] ? this._find(d['with']) : null;
@@ -162,7 +163,7 @@ LP.Channels.prototype.step = function (t, dt) {
           st.next = t + rng.gap(mean, st);
           st.dbl = rng() < (d['double'] == null ? 0.12 : d['double']);
         }
-        var cl = d.close || 0.085, ho = d.hold || 0.045, op = d.open || 0.17, eb = t - st.t0;
+        var cl = LP.or(d.close, 0.085), ho = LP.or(d.hold, 0.045), op = LP.or(d.open, 0.17), eb = t - st.t0;
         if (st.dbl && eb > cl + ho + op + 0.09) { st.t0 = t; st.dbl = false; eb = 0; }
         v = eb < 0 ? 0 : (eb < cl ? LP.ease(eb / cl) : (eb < cl + ho ? 1 : (eb < cl + ho + op ? 1 - LP.ease((eb - cl - ho) / op) : 0)));
         break;
@@ -187,7 +188,7 @@ LP.Channels.prototype.step = function (t, dt) {
         break;
       }
       case 'noise':
-        v = LP.wander(t * (d.rate || 0.3), d.seed || i) * (d.amp == null ? 1 : d.amp);
+        v = LP.wander(t * LP.or(d.rate, 0.3), d.seed || i) * (d.amp == null ? 1 : d.amp);
         break;
       case 'pointer': {                  // notice the visitor: -1..1 toward where the pointer is
         var P = this.world.pointer, tg = 0;
@@ -213,7 +214,7 @@ LP.Channels.prototype.fire = function (name, amp) {
   var c = this._find(name); if (!c) return;
   var d = c.def, st = c.state, rng = this.world.rng, t = this.world.time;
   if (c.type === 'blink') { st.next = t; }
-  else if (c.type === 'pulse') { st.t0 = t + (d.delay || 0); st.amp = amp != null ? amp : rng.pick(d.amp || 1); st.left = d.repeat ? Math.floor(rng.pick(d.repeat)) : 0; if (d.every) st.next = t + rng.pick(d.every); }
+  else if (c.type === 'pulse') { st.t0 = t + (d.delay || 0); st.amp = amp != null ? amp : rng.pick(LP.or(d.amp, 1)); st.left = d.repeat ? Math.floor(rng.pick(d.repeat)) : 0; if (d.every) st.next = t + rng.pick(d.every); }
   else if (c.type === 'wander') { st.next = t; }
 };
 LP.Channels.prototype._find = function (name) {
@@ -258,7 +259,7 @@ LP.Light = function (cfg, size, rng) {
   this.shade = s ? {
     amount: s.amount == null ? 0.32 : s.amount, scale: s.scale || size[0] * 0.9,
     dir: s.dir || [1, 0.15], speed: s.speed == null ? 0.06 : s.speed,
-    cover: s.cover || [0.4, 0.62], rate: s.rate || 0.05, soft: s.soft == null ? 0.16 : s.soft,
+    cover: s.cover || [0.4, 0.62], rate: LP.or(s.rate, 0.05), soft: s.soft == null ? 0.16 : s.soft,
     horizon: s.horizon == null ? 0 : s.horizon, near: s.near == null ? 0 : s.near,
     tint: s.tint || [0.7, 0.74, 0.86], seed: rng() * 50, ox: 0, oy: 0, coverNow: 0.5
   } : null;

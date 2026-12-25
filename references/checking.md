@@ -4,13 +4,13 @@
 
 ## 1. 捕获入口
 
-以下命令从implementation目录运行。先用`--help`核实参数；所有自建Chrome加`--disable-features=MacAppCodeSignClone`，退出时关闭浏览器并删除自己创建的临时profile。
+以下命令从技能根目录运行。先用`--help`核实参数；所有自建Chrome加`--disable-features=MacAppCodeSignClone`，退出时关闭浏览器并删除自己创建的临时profile。
 
 ```sh
-node scripts/capture.mjs JOB/out/index.html --out JOB/check --every 0.5 --duration 12
-node scripts/capture.mjs JOB/out/index.html --out JOB/check/corners --times 3,5,7,9 --pointer corners:2-10
-node scripts/capture.mjs JOB/out/index.html --out JOB/check --video 16
-python3 scripts/picture.py sheet FRAMES --out JOB/check/sheet.jpg --motion
+bin/living-picture capture JOB/out/index.html --out JOB/check --every 0.5 --duration 12
+bin/living-picture capture JOB/out/index.html --out JOB/check/corners --times 3,5,7,9 --pointer corners:2-10
+bin/living-picture capture JOB/out/index.html --out JOB/check --video 16
+bin/living-picture sheet FRAMES --out JOB/check/sheet.jpg --motion
 ```
 
 时间、时长、尺寸均按事件选择；以上仅示范语法。要近看某个动作，先用 `--channels blink,tilt,…`（各通道范围与峰值时刻）和 `--track "layer:x,y;…"`（某点最大位移及时刻）密集取样找时刻，再在那几个时刻取高清帧；释放元素用 `picture.py inspect work --layer id --pieces` 逐件看，静止误差看 `work/review/rest-residual.png` 与 `layers.json` 的 `rest_clusters`。快速闭眼、接触和跳变需更密采样；半秒帧可能完全漏掉。记录seed、时间、输入、相机、视口、DPR和版本。实际执行器不支持该捕获路径时，用同一播放器的seek/advance/snapshot接口捕获，保留等价参数，不能假报已运行。

@@ -121,7 +121,7 @@ fetch('art/scene.json').then(r => r.json()).then(scene => {
 </script>
 ```
 
-原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。细节见 `references/embedding.md`。
+原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。请让服务器对 `.js` 和 `.json` 开启 gzip 或 brotli：播放器脚本约 155 KB，压缩后约 50 KB。图层可以用 `bundle --format lossless` 打包得更小，像素不变。细节见 `references/embedding.md`。
 
 ### 之后怎么调
 
@@ -194,7 +194,13 @@ fetch('art/scene.json').then(r => r.json()).then(scene => {
 请更新到最新版本：取帧的 Chrome 已用 `--use-mock-keychain` 启动，不再访问钥匙串。若仍有对话框留在屏幕上，点“取消”，**不要**点“还原为默认设置”（那会清空你保存的密码）。
 
 **`living-picture` 找不到 Python 或提示缺少 numpy？**
-运行 `living-picture doctor`，它会说明选了哪个 Python、为什么。也可以设置 `LIVING_PICTURE_PYTHON` 指向装好依赖的那个 `python3`。
+运行 `living-picture doctor`，它会说明选了哪个 Python、为什么，并给出适合它的安装命令。用 Homebrew 的 Python 时，直接 `pip install` 会被拒绝（externally managed），请照 `doctor` 给的命令装到 `~/.living-picture-python`，之后会自动找到。也可以设置 `LIVING_PICTURE_PYTHON` 指向装好依赖的那个 `python3`。
+
+**`living-picture new` 中途断了（关了终端、死机、断电）？**
+再运行一次同样的命令即可：上次留下的半成品会自动清理，你自己放在目录里的文件不动。正在运行的不受影响，会提示稍等。
+
+**安装脚本说 `skip`，还是旧版本？**
+那个位置已经有一份别的拷贝或链接，脚本不会替你删。照它打印的那一行命令移开，再运行一次。
 
 **没有 Chrome？**
 装 Chrome、Chromium 或 Edge 任意一个，或用 `CHROME_PATH` 指定浏览器路径。
@@ -222,6 +228,8 @@ scripts/
   macos/                     按需编译的 Swift 小工具（Vision、ImageIO、AVFoundation）
 runtime/src/                 网页播放器源码，打包时拼成 living-picture.js
 references/                  读画、切层、运动词汇、检查（含常见失误清单）、照片拉正、网页接入、安装与调用、Mac 功能
+tests/core/                  核心工具的快速测试（python3 -m unittest discover -s tests/core）
+tests/player/                播放器在网页里的行为测试（node tests/player/test_player.mjs，需 Node 22 和 Chrome）
 tests/photo/                 照片拉正的独立基准：模拟手机照片和真值，给校正打分
 workflows/                   多幅画并行处理的工作流
 examples/night-house/        一张脚本画出的小图的完整示例（plan、scene 都在）

@@ -1,0 +1,46 @@
+name: core
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install numpy scipy pillow
+      - name: Unit tests
+        run: python -m unittest discover -s tests/core -v
+      - name: Player in a page
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: node tests/player/test_player.mjs
+      - name: Player sources parse
+        run: |
+          cat runtime/src/*.js > "$RUNNER_TEMP/runtime.js"
+          node --check "$RUNNER_TEMP/runtime.js"
+          node --check scripts/capture.mjs
+      # capture exits 1 when the video it was asked for cannot be encoded
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+      - name: Example end to end (prepare, cut, bundle, capture)
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          d="$RUNNER_TEMP/nh"; mkdir -p "$d"
+          cp examples/night-house/plan.json examples/night-house/scene.json "$d/"
+          python scripts/picture.py prepare examples/night-house/night-house.png --out "$d/work"
+          python scripts/picture.py cut "$d/plan.json"
+          python scripts/picture.py bundle "$d/scene.json" --out "$d/out"
+          node scripts/capture.mjs "$d/out/index.html" --out "$d/check" --times 0,1,2.5 --png
+          node scripts/capture.mjs "$d/out/index.html" --out "$d/video" --video 1 --fps 24 --png --keep-frames
+          # frames sit on absolute ticks: 24 fps frame 12 is the still at 0.5 s
+          node scripts/capture.mjs "$d/out/index.html" --out "$d/half" --times 0.5 --png
+          cmp "$d/video/f_frames/v_00012.png" "$d/half/f_t00.50.png"

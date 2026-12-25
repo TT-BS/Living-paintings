@@ -7,12 +7,14 @@ Writes two forms:
                      and is what the frame-capture tool loads)
 """
 import base64
+import html
 import io as _io
 import json
 import os
 
 from PIL import Image, ImageChops
 from . import imgops as image_io
+from . import scenecheck
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -29,9 +31,21 @@ def runtime_js():
 
 
 def _encode(im, fmt, quality):
-    """Encode one layer. "auto" keeps a layer lossless when that costs little
-    (flat colour, line art, small cut-outs) and otherwise uses lossy WebP."""
+    """Encode one layer. "lossless" is the smaller of PNG and lossless WebP, the same
+    pixels either way. "auto" keeps a layer lossless when that costs little
+    (flat colour, line art, small cut-outs) and otherwise uses lossy WebP.
+    Where Pillow cannot write WebP every one of these is PNG."""
     buf = _io.BytesIO()
+    if fmt not in ("png", "jpg") and not image_io.writes_webp():
+        fmt = "png"
+    if fmt == "lossless":
+        png = _encode(im, "png", quality)
+        if max(im.size) > 16383:                 # WebP's limit
+            return png
+        # exact: the colour under full transparency is kept too
+        im.save(buf, "WEBP", lossless=True, exact=True, quality=70, method=4)
+        webp = buf.getvalue()
+        return (webp, "image/webp") if len(webp) < len(png[0]) and _same_pixels(im, webp) else png
     if fmt == "png":
         im.save(buf, "PNG", optimize=True)
         return buf.getvalue(), "image/png"
@@ -223,10 +237,16 @@ def light_map(spec, size, picture=None):
     return img, prev
 
 
+def _script_json(value):
+    """JSON inside a <script>: a "</script>" or "<!--" in some name must not end or swallow the page's own."""
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def _uri(data, mime):
     return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
 
 
+# The box states both its sides: Safari 14 knows neither aspect-ratio nor inset, and would give it no height.
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -234,11 +254,11 @@ PAGE = """<!doctype html>
 <style>
   html, body { margin: 0; height: 100%%; background: %(bg)s; }
   body { display: flex; align-items: center; justify-content: center; }
-  .living-picture { position: relative; width: min(94vw, calc(94vh * %(w)d / %(h)d)); aspect-ratio: %(w)d / %(h)d; overflow: hidden; }
-  .living-picture > img { position: absolute; inset: 0; width: 100%%; height: 100%%; display: block; }
+  .living-picture { position: relative; width: min(94vw, calc(94vh * %(w)d / %(h)d)); height: min(94vh, calc(94vw * %(h)d / %(w)d)); overflow: hidden; }
+  .living-picture > img { position: absolute; left: 0; top: 0; width: 100%%; height: 100%%; display: block; }
 </style></head>
 <body>
-<div class="living-picture" id="picture"><img src="%(fallback)s" alt="%(alt)s"></div>
+<div class="living-picture" id="picture"%(mount)s><img src="%(fallback)s" alt="%(alt)s"></div>
 %(scripts)s
 </body></html>
 """
@@ -248,6 +268,14 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     scene_dir = os.path.dirname(os.path.abspath(scene_path))
     with open(scene_path, encoding="utf-8") as f:
         scene = json.load(f)
+    js = runtime_js()
+    hook_text = ""
+    if scene.get("hooks"):
+        with open(os.path.join(scene_dir, scene["hooks"]), encoding="utf-8") as f:
+            hook_text = f.read()
+    warnings = scenecheck.check(scene, js, hook_text)
+    for w in warnings:
+        log("WARNING: " + w)
     work = scene.pop("work", "work")
     if not os.path.isabs(work):
         work = os.path.join(scene_dir, work)
@@ -266,6 +294,8 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     encoding = []
     fixed_contracts = []
     total = 0
+    if not image_io.writes_webp() and any(L.get("format", fmt) not in ("png", "jpg") for L in scene["layers"]):
+        log("WARNING: this Pillow cannot write WebP, so the layers are PNG: nothing is lost, the files are larger")
     for L in scene["layers"]:
         ref = L.pop("from", L["id"])
         if ref not in by_id:
@@ -295,6 +325,11 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
         name = "layers/%s.%s" % (ref, {"image/png": "png", "image/jpeg": "jpg"}.get(mime, "webp"))
         with open(os.path.join(site, name), "wb") as f:
             f.write(data)
+        # A reused output directory must not ship this layer a second time in its former format.
+        for ext in ("png", "jpg", "webp"):
+            old = "layers/%s.%s" % (ref, ext)
+            if old != name and old not in assets and os.path.exists(os.path.join(site, old)):
+                os.remove(os.path.join(site, old))
         L["src"] = name
         assets[name] = _uri(data, mime)
         total += len(data)
@@ -345,8 +380,7 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     hooks = scene.pop("hooks", None)
     if hooks:
         import hashlib
-        with open(os.path.join(scene_dir, hooks), encoding="utf-8") as f:
-            hooks_src = f.read().strip().rstrip(";")
+        hooks_src = hook_text.strip().rstrip(";")
         scene["hooksId"] = "h" + hashlib.sha256(hooks_src.encode("utf-8")).hexdigest()[:10]
     # the closing bracket goes on its own line, so a trailing // comment in the file cannot swallow it
     reg = ('(window.LivingPictureHooks = window.LivingPictureHooks || {})["%s"] = (\n%s\n);\n'
@@ -375,7 +409,6 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     }
     if not scene["assetContract"]["all_layer_encodings_lossless"]:
         log("WARNING: explicit layer encoding changed pixels; original fallback remains lossless, active-layer equality is not claimed")
-    js = runtime_js()
     with open(os.path.join(site, "living-picture.js"), "w", encoding="utf-8") as f:
         f.write(js)
     with open(os.path.join(site, "scene.json"), "w", encoding="utf-8") as f:
@@ -384,22 +417,21 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
         with open(os.path.join(site, "hooks.js"), "w", encoding="utf-8") as f:
             f.write(reg)
 
-    title = title or "Living picture"
+    title, alt = html.escape(title or "Living picture"), html.escape(alt)
     W, H = scene["size"]
-    served = ('%s<script src="living-picture.js"></script>\n<script>\n'
-              'fetch("scene.json").then(function(r){return r.json()}).then(function(scene){'
-              'window.__lp=LivingPicture.mount("#picture",scene,{});});\n</script>'
-              % ('<script src="hooks.js"></script>\n' if hooks_src else ""))
+    # the player finds data-living-picture by itself: no inline script, so a strict Content-Security-Policy allows the page
+    served = '%s<script src="living-picture.js"></script>' % ('<script src="hooks.js"></script>\n' if hooks_src else "")
     with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as f:
-        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback="picture.png", alt=alt, scripts=served))
+        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback="picture.png", alt=alt, scripts=served,
+                        mount=' data-living-picture="scene.json"'))
 
     inline = ("<script>\n%s\n</script>\n<script>\n%svar scene=%s;\nvar assets=%s;\n"
               "assets['picture.png']=document.querySelector('#picture > img').src;\n"
               "window.__lp=LivingPicture.mount('#picture',scene,{assets:assets,motion:(/[?&]force/.test(location.search)?'force':undefined)});\n</script>"
-              % (js, reg, json.dumps(scene, ensure_ascii=False), json.dumps(assets)))
+              % (js, reg, _script_json(scene), _script_json(assets)))
     single = os.path.join(out_dir, "index.html")
     with open(single, "w", encoding="utf-8") as f:
-        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline))
+        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline, mount=""))
     log("bundled %d layers, %.0f KB of images -> %s" % (len(scene["layers"]), total / 1024.0, single))
     return {"page": single, "site": site, "layers": len(scene["layers"]), "image_kb": round(total / 1024.0),
-            "asset_contract": scene["assetContract"]}
+            "scene_warnings": warnings, "asset_contract": scene["assetContract"]}

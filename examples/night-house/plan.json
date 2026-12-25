@@ -29,7 +29,7 @@
        58
       ]
      ],
-     "soft": 0.04
+     "soft": 0.3
     }
    ],
    "fill": {
@@ -207,7 +207,7 @@
   },
   {
    "id": "smoke",
-   "feather": 0.8,
+   "feather": 0,
    "parts": [
     {
      "wand": [

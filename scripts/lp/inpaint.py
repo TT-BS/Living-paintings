@@ -21,12 +21,17 @@ def diffuse_fill(img, hole, soften=(8.0, 3.0), source=None):
         raise ValueError("fill has no known pixels in its declared background source")
     idx = ndi.distance_transform_edt(~known, return_distances=False, return_indices=True)
     out = np.where(hole[...,None], img[idx[0], idx[1]], img).copy()
-    dist = ndi.distance_transform_edt(hole)
+    # Only the hole changes, and the blur reads no further than its own kernel.
+    at = io.support(hole, int(4 * max(soften) + 0.5) + 1)
+    inside, near = hole[at], out[at]
+    dist = ndi.distance_transform_edt(inside)
+    allowed = (inside | known[at]).astype(np.float32)
     for sigma in soften:
-        allowed = (hole | known).astype(np.float32)
-        blur = io.gaussian(out*allowed[...,None], sigma)/np.maximum(io.gaussian(allowed,sigma)[...,None],1e-8)
+        blur = io.gaussian(near*allowed[...,None], sigma)/np.maximum(io.gaussian(allowed,sigma)[...,None],1e-8)
         t = np.clip(dist / (sigma * 1.5), 0, 1)[..., None]
-        out = np.where(hole[..., None], out * (1 - t) + blur * t, out)
+        near = np.where(inside[..., None], near * (1 - t) + blur * t, near)
+    out = out.astype(near.dtype)
+    out[at] = near
     return out
 
 
@@ -44,24 +49,73 @@ def _offsets(half, step):
     return [(dy, dx) for dy in r for dx in r]
 
 
-def _dist(pad, cpad, half, ty, tx, sy, sx, offs):
+# Patches are scored a block at a time: all offsets of a few thousand patches stay in
+# cache together, which one pass per offset over every patch does not.
+_BLOCK = 4096
+
+
+def _term(P, C, bt, bs, o):
+    """One offset's share of the patch distance, and the trust it is weighted by."""
+    t = bt + o
+    w = C.take(t)
+    df = P.take(t, axis=0)
+    df -= P.take(bs + o, axis=0)
+    df *= df
+    e = df[:, 0] + df[:, 1]
+    e += df[:, 2]
+    e *= w
+    return e, w
+
+
+def _dist(P, C, bt, bs, offs):
     """Patch difference, trusting real paint more than our own guesses.
 
-    `cpad` is 1 on known pixels and small inside the hole, so a patch on the
-    hole's edge is matched by the real context it touches, and good paint
-    grows inward from the edge instead of an early guess reinforcing itself.
+    P (N x 4: RGB and an unused lane, because four-wide rows gather faster) and C
+    (N) are the padded picture and its trust, flattened; bt and bs are flat patch
+    centres (target, source) and offs flat offsets. C is 1 on known pixels and
+    small inside the hole, so a patch on the hole's edge is matched by the real
+    context it touches, and good paint grows inward from the edge instead of an
+    early guess reinforcing itself. Returns the distance and the weight it was
+    divided by; the weight depends on the target only.
     """
-    d = np.zeros(len(ty), dtype=np.float32)
-    wsum = np.zeros(len(ty), dtype=np.float32)
-    for dy, dx in offs:
-        yy, xx = ty + half + dy, tx + half + dx
-        a = pad[yy, xx]
-        b = pad[sy + half + dy, sx + half + dx]
-        df = a - b
-        w = cpad[yy, xx]
-        d += (df * df).sum(-1) * w
-        wsum += w
-    return d / np.maximum(wsum, 1e-6)
+    d = np.zeros(len(bt), dtype=np.float32)
+    weight = np.zeros(len(bt), dtype=np.float32)
+    for a in range(0, len(bt), _BLOCK):
+        b = slice(a, a + _BLOCK)
+        t, r, db, wb = bt[b], bs[b], d[b], weight[b]
+        for o in offs:
+            e, w = _term(P, C, t, r, o)
+            db += e
+            wb += w
+    weight = np.maximum(weight, 1e-6)
+    return d / weight, weight
+
+
+def _improve(P, C, bt, bs, offs, weight, best):
+    """Which candidates score strictly below `best`, and their scores.
+
+    The same sum as _dist in the same order, but a candidate is dropped as soon
+    as its partial score reaches `best`: every term is nonnegative, so it could
+    only grow. The outcome is exactly that of scoring every candidate in full.
+    """
+    won, score = [], []
+    last = len(offs) - 1
+    for a in range(0, len(bt), _BLOCK):
+        b = slice(a, a + _BLOCK)
+        t, r, w, m = bt[b], bs[b], weight[b], best[b]
+        sel = np.arange(a, a + len(t))
+        d = np.zeros(len(t), dtype=np.float32)
+        for k, o in enumerate(offs):
+            d += _term(P, C, t, r, o)[0]
+            if k == last or k % 4 == 3:
+                alive = np.flatnonzero(d / w < m)
+                if k == last or len(alive) < 0.85 * len(t):
+                    sel, d, w, m, t, r = sel[alive], d[alive], w[alive], m[alive], t[alive], r[alive]
+                    if not len(sel):
+                        break
+        won.append(sel)
+        score.append(d / w)
+    return np.concatenate(won), np.concatenate(score)
 
 
 def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, search):
@@ -89,7 +143,25 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
         pad = np.pad(img, ((half, half), (half, half), (0, 0)), mode="edge")
         trust = min(0.6, 0.12 + 0.16 * it)
         cpad = np.pad(np.where(hole, trust, 1.0).astype(np.float32), ((half, half), (half, half)), mode="edge")
-        d = _dist(pad, cpad, half, ty, tx, cy, cx, offs)
+        Wp = pad.shape[1]
+        P = np.zeros((pad.shape[0] * Wp, 4), dtype=pad.dtype)
+        P[:, :3] = pad.reshape(-1, 3)
+        C = cpad.reshape(-1)
+        flat = [dy * Wp + dx for dy, dx in offs]
+        origin = half * Wp + half
+        bt = ty * Wp + tx + origin
+        d, weight = _dist(P, C, bt, cy.astype(np.intp) * Wp + cx + origin, flat)
+
+        def attempt(ok, ay, ax):
+            """Move every target in `ok` whose candidate source is strictly better."""
+            q = np.flatnonzero(ok)
+            if not len(q):
+                return
+            by, bx = ay[q], ax[q]
+            won, dn = _improve(P, C, bt[q], by.astype(np.intp) * Wp + bx + origin, flat, weight[q], d[q])
+            sel = q[won]
+            cy[sel], cx[sel], d[sel] = by[won], bx[won], dn
+
         ny[ty, tx], nx[ty, tx] = cy, cx
 
         # propagation: take a neighbour's match, shifted
@@ -103,12 +175,12 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
                 ax = nx[qy, qx] + dx * s
                 ok = (ay >= 0) & (ay < H) & (ax >= 0) & (ax < W)
                 ok[ok] = valid_src[ay[ok], ax[ok]]
+                # a candidate equal to the current match scores exactly d (same
+                # pad, same arithmetic), so it can never win: skip it
+                ok &= (ay != cy) | (ax != cx)
                 if not ok.any():
                     continue
-                dn = _dist(pad, cpad, half, ty[ok], tx[ok], ay[ok], ax[ok], offs)
-                better = dn < d[ok]
-                sel = np.nonzero(ok)[0][better]
-                cy[sel], cx[sel], d[sel] = ay[ok][better], ax[ok][better], dn[better]
+                attempt(ok, ay, ax)
                 ny[ty, tx], nx[ty, tx] = cy, cx
 
         # random search around the current match, shrinking radius
@@ -118,11 +190,9 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
             ax = cx + rng.integers(-int(rad), int(rad) + 1, n)
             ok = (ay >= 0) & (ay < H) & (ax >= 0) & (ax < W)
             ok[ok] = valid_src[ay[ok], ax[ok]]
+            ok &= (ay != cy) | (ax != cx)
             if ok.any():
-                dn = _dist(pad, cpad, half, ty[ok], tx[ok], ay[ok], ax[ok], offs)
-                better = dn < d[ok]
-                sel = np.nonzero(ok)[0][better]
-                cy[sel], cx[sel], d[sel] = ay[ok][better], ax[ok][better], dn[better]
+                attempt(ok, ay, ax)
             rad *= 0.5
         ny[ty, tx], nx[ty, tx] = cy, cx
 
@@ -136,18 +206,23 @@ def _level(img, hole, valid_src, nnf, rng, half, iters, target, sharp, step, sea
         hy, hx = np.nonzero(hole & io.dilate(target, half))
         acc = np.zeros((len(hy), 3), dtype=np.float32)
         wsum = np.zeros(len(hy), dtype=np.float32)
+        # Flat gathers; a proposal from outside the image or from a non-target
+        # pixel carries weight 0, and adding 0 leaves acc and wsum bit-for-bit
+        # unchanged, so no per-offset boolean subsetting is needed.
+        wflat, nyf, nxf = wmap.reshape(-1), ny.reshape(-1), nx.reshape(-1)
+        imf = img.reshape(-1, 3)
         for dy, dx in full:
             qy, qx = hy - dy, hx - dx
-            ok = (qy >= 0) & (qy < H) & (qx >= 0) & (qx < W)
-            w = np.zeros(len(hy), dtype=np.float32)
-            w[ok] = wmap[qy[ok], qx[ok]]
-            ok &= w > 0
-            if not ok.any():
+            inside = (qy >= 0) & (qy < H) & (qx >= 0) & (qx < W)
+            q = np.clip(qy, 0, H - 1) * W + np.clip(qx, 0, W - 1)
+            w = wflat.take(q)
+            w[~inside] = 0
+            if not w.any():
                 continue
-            sy = np.clip(ny[qy[ok], qx[ok]] + dy, 0, H - 1)
-            sx = np.clip(nx[qy[ok], qx[ok]] + dx, 0, W - 1)
-            acc[ok] += img[sy, sx] * w[ok, None]
-            wsum[ok] += w[ok]
+            sy = np.clip(nyf.take(q) + dy, 0, H - 1)
+            sx = np.clip(nxf.take(q) + dx, 0, W - 1)
+            acc += imf.take(sy.astype(np.intp) * W + sx, axis=0) * w[:, None]
+            wsum += w
         got = wsum > 0
         img = img.copy()
         img[hy[got], hx[got]] = acc[got] / wsum[got, None]

@@ -41,6 +41,8 @@ LP.noise2 = function (x, y) {
 LP.wander = function (x, seed) {
   return (LP.noise1(x + seed * 17.3) - 0.5) * 1.4 + (LP.noise1(x * 2.37 + seed * 5.1 + 40) - 0.5) * 0.6;
 };
+/* a setting, or its default when it is not given: a written 0 is a value, not a gap */
+LP.or = function (v, d) { return v == null ? d : v; };
 LP.clamp = function (x, a, b) { return x < a ? a : (x > b ? b : x); };
 LP.lerp = function (a, b, t) { return a + (b - a) * t; };
 LP.smooth = function (a, b, x) { var t = LP.clamp((x - a) / (b - a || 1e-9), 0, 1); return t * t * (3 - 2 * t); };
@@ -195,6 +197,8 @@ LP.FS = [
   '    col = mix(ca, cb, abs(a - 0.5) * 2.0);',
   '  } else col = samp(p);',
   '  if (u_nblink>0) col=blinkPaint(p,col);',
+  // nothing painted here: every light below scales with coverage, so skip them (a glaze's "nothing" is white)
+  '  if (col.a == 0.0) { gl_FragColor = vec4(u_blend > 0.5 ? 1.0 : 0.0); return; }',
   '  vec3 rgb = col.rgb + shine * col.a;',
   // relight: paint keeps the light of where it was painted; moved, it takes the light where it is now.
   // Rest position of this texel vs where it is now; at rest the two samples are the same, so the factor is exactly 1.
@@ -229,8 +233,9 @@ LP.FS = [
   '  gl_FragColor = o;',
   '}'].join('\n');
 
+LP.CONTEXT = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: false, powerPreference: 'low-power' };
 LP.GL = function (canvas) {
-  var opts = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: false, powerPreference: 'low-power' };
+  var opts = LP.CONTEXT;
   var gl = canvas.getContext('webgl', opts) || canvas.getContext('experimental-webgl', opts);
   if (!gl) return null;
   function sh(type, src) {
