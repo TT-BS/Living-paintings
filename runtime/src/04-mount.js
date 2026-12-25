@@ -23,6 +23,8 @@ LP.makeRoom = function () {
 };
 /* Milliseconds in view before a picture that gave its context up is built again: one that is scrolled past is not. */
 LP.LINGER = 150;
+/* Milliseconds a picture in view waits for the browser to give back a context it took away, before it asks for a new one. */
+LP.REGAIN = 1000;
 LP.IMAGE_AWAY = '-99999px -99999px';
 /* What the page does to the image, it does to the moving picture too: a zoom on hover, a fade, a mask. */
 LP.FOLLOWED = ['transform', 'translate', 'scale', 'rotate', 'filter', 'mixBlendMode', 'clipPath', 'mask'];
@@ -129,7 +131,7 @@ LP.mount = function (target, scene, opts) {
   var inst = { world: world, canvas: canvas, fallback: fallback, playing: false, ready: null, reduced: !!(mq && mq.matches), scripted: false, disposed: false, error: null, renders: 0, resting: false, restUntil: null, restChecks: 0, restDeclines: 0, leftAt: 0 };
   LP.instances.push(inst); el.__livingPicture = inst;
   var G = null, raf = 0, lastNow = 0, acc = 0, visible = !document.hidden, onscreen = true, userPaused = opts.autoplay === false, btn = null;
-  var generation = 0, pending = null, controller = null, removers = [], lost = false, io = null, parked = false, printing = false;
+  var generation = 0, pending = null, controller = null, removers = [], lost = false, lostAt = 0, losses = 0, io = null, parked = false, printing = false;
   var STEP = 1 / 60;
   var sleep = null, restTimer = 0, restTicket = 0, restBlockedUntil = -1;
   function listen(target, name, fn, options) { target.addEventListener(name, fn, options); removers.push(function () { target.removeEventListener(name, fn, options); }); }
@@ -284,18 +286,34 @@ LP.mount = function (target, scene, opts) {
     var ext = G && canvas !== el && G.gl.getExtension('WEBGL_lose_context');
     releaseGraphics();
     if (!ext) return;
-    var old = canvas;
-    if (!last) {
-      inst.canvas = canvas = old.cloneNode(false); if (old.parentNode) old.parentNode.replaceChild(canvas, old);
-      if (io) { io.unobserve(old); io.observe(canvas); }
-    }
+    if (!last) freshCanvas();
     ext.loseContext();
+  }
+  function freshCanvas(made) {
+    var old = canvas; inst.canvas = canvas = made || old.cloneNode(false); if (old.parentNode) old.parentNode.replaceChild(canvas, old);
+    if (io) { io.unobserve(old); io.observe(canvas); }
+  }
+  // The browser took the context away. Out of sight that is as good as parked. In view a new one is asked for, if there is room once those
+  // out of sight have given theirs up; if not, the still picture stays until another one leaves. After three times in one stay on screen
+  // something else on the page wants the contexts too, and taking them from each other in turn would never end.
+  function shelve() { if (!lost || onscreen || inst.scripted || canvas === el || !inst.images) return; letGo(); parked = true; }
+  function letGo(made) {      // the browser may still revive the old canvas, which would only cost another picture its context
+    canvas.addEventListener('webglcontextrestored', function () { var x = this.getContext('webgl').getExtension('WEBGL_lose_context'); if (x) x.loseContext(); });
+    freshCanvas(made); lost = false; status();
+  }
+  function regain() {
+    if (LP.live() >= LP.MAX_LIVE && !LP.instances.some(function (p) { return p.outOfSight(); })) return;
+    LP.makeRoom();
+    var made = canvas.cloneNode(false);
+    if (!made.getContext('webgl', LP.CONTEXT)) { losses++; lostAt = performance.now(); return linger(); }      // the graphics chip is not back yet
+    letGo(made); inst.ready = initialize(); inst.ready.catch(function () {});
   }
   // Out of sight and over the limit: only the still picture and the decoded images are kept.
   inst.outOfSight = function () { return !!G && !onscreen && !inst.scripted && canvas !== el; };
   inst.park = function () { if (!inst.outOfSight()) return; clearRest(); stop(); still(); releaseContext(); reset(); parked = true; };
   var lingering = 0;
-  function wanted() { return parked && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed; }
+  function wanted() { return (parked || lost && losses < 4 && canvas !== el && !inst.scripted) && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed; }
+  inst.linger = linger;
   function linger() {
     if (!wanted() || lingering) return;
     var r = canvas.getBoundingClientRect(), t = performance.now();
@@ -305,8 +323,9 @@ LP.mount = function (target, scene, opts) {
       // enough for the next one to have lingered. Nor when it has left already, which a busy page hears later than this.
       var q = canvas.getBoundingClientRect(), H = window.innerHeight, speed = Math.hypot(q.left - r.left, q.top - r.top) / H / (performance.now() - t) * 1000;
       if (speed > 1.5 || q.bottom < -80 || q.top > H + 80) return linger();
+      if (lost) return regain();
       unpark(); wake();
-    }, LP.LINGER);
+    }, Math.max(LP.LINGER, lost ? lostAt + LP.REGAIN - t : 0));
   }
   function unpark() {
     clearTimeout(lingering); lingering = 0;
@@ -643,6 +662,7 @@ LP.mount = function (target, scene, opts) {
     if (sizes) sizes.disconnect();
     parked = false; clearTimeout(lingering); releaseContext(true); inst.images = null;
     var ii = LP.instances.indexOf(inst); if (ii >= 0) LP.instances.splice(ii, 1);
+    LP.instances.forEach(function (p) { p.linger(); });
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
@@ -758,7 +778,7 @@ LP.mount = function (target, scene, opts) {
     }).finally(function () { if (ticket === generation) { pending = null; controller = null; } });
     return pending;
   }
-  function onLost(e) { if (e.target !== canvas) return; e.preventDefault(); if (inst.disposed) return; lost = true; clearRest(); stop(); still(); status(); cancelLoad(); releaseGraphics(); }
+  function onLost(e) { if (e.target !== canvas) return; e.preventDefault(); if (inst.disposed) return; lost = true; lostAt = performance.now(); losses++; clearRest(); stop(); still(); status(); cancelLoad(); releaseGraphics(); shelve(); linger(); }
   function onRestored(e) { if (e.target !== canvas || inst.disposed) return; lost = false; inst.ready = initialize(); inst.ready.catch(function () {}); }
   // on the container, in the capture phase: the canvas in it can be exchanged
   listen(el, 'webglcontextlost', onLost, true); listen(el, 'webglcontextrestored', onRestored, true);
@@ -770,11 +790,14 @@ LP.mount = function (target, scene, opts) {
   listen(window, 'beforeprint', onPrint); listen(window, 'afterprint', onPrint);
   listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
   if (typeof IntersectionObserver === 'function') {
-    var r0 = canvas.getBoundingClientRect(); onscreen = r0.width > 0 && r0.bottom > -80 && r0.top < window.innerHeight + 80;      // until the observer reports
+    var r0 = canvas.getBoundingClientRect();      // until the observer reports
+    onscreen = r0.width > 0 && r0.bottom > -80 && r0.top < window.innerHeight + 80 && r0.right > -80 && r0.left < window.innerWidth + 80;
     io = new IntersectionObserver(function (en) {
       var last = en[en.length - 1]; if (inst.disposed || last.target !== canvas) return;
-      if (onscreen && !last.isIntersecting) inst.leftAt = performance.now();
-      onscreen = last.isIntersecting; if (!onscreen) { clearTimeout(lingering); lingering = 0; } wake();
+      var left = onscreen && !last.isIntersecting; onscreen = last.isIntersecting;
+      if (left) inst.leftAt = performance.now();
+      if (!onscreen) { clearTimeout(lingering); lingering = losses = 0; shelve(); }
+      wake(); if (left) LP.instances.forEach(function (p) { p.linger(); });      // one may be waiting for room
     }, { rootMargin: '80px' }); io.observe(canvas);
   }
   // drawing keeps canvas and button in place; so does this while paused, when only the button is seen

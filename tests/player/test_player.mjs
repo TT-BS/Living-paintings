@@ -208,6 +208,16 @@ const tests = {
       for (y of [500, 1000, 99999]) { scrollTo(0, y); await reported(); await frames(2); } out.push(same()); scrollTo(0, 800); await until(() => seen().length > 1 && seen().every((p) => shows(p) === 'motion')); out.push(!same());
       return out.concat(ps.filter((p) => p.error).length)`), [...Array(8).fill(true), 0], 'in view, contexts held; none built on the way, then built'); await t.close();
   },
+  'a strip of many pictures: only those near the screen take a context, and one that loses its own in view gets another, if there is room': async () => {
+    const ids = Array.from({ length: 18 }, (_, i) => 's' + i), t = await open(page('<div id="strip" style="display:flex;width:600px;overflow:auto">' + ids.map((i) => art(i, 'flex:none;width:200px;margin-right:60px')).join('') + '</div>'));
+    equal(await t.run(`var made = 0, get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (k) { if (/webgl/.test(k) && !this.met) { this.met = true; made++; } return get.apply(this, arguments); };
+      LivingPicture.lib.MAX_LIVE = 3; LivingPicture.lib.REGAIN = 200; var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = [], plays = (p) => p.playing && shows(p) === 'motion'; await Promise.all(ps.map((p) => p.ready));
+      out.push(await until(() => ps.slice(0, 3).every(plays)), made); function lose(p) { p.canvas.getContext('webgl').getExtension('WEBGL_lose_context').loseContext(); }
+      var old = ps[0].canvas; lose(ps[0]); await until(() => !ps[0].playing); out.push(shows(ps[0]), await until(() => plays(ps[0])), ps[0].canvas !== old && !old.isConnected);
+      LivingPicture.lib.MAX_LIVE = 2; made = 0; lose(ps[0]); await until(() => !ps[0].playing); await wait(500); out.push(made, shows(ps[0]), plays(ps[1]));
+      ps[1].destroy(); out.push(await until(() => plays(ps[0])), made, ps.filter((p) => p.world.G && !p.disposed).length); return out`),
+    [true, 3, 'image', true, true, 0, 'image', true, true, 1, 2], 'in view, contexts made; lost, back, on a new canvas; no room: none made, still, neighbour plays; the neighbour left: back, one made, one held'); await t.close();
+  },
   'mounting and unmounting over and over leaves nothing behind': async () => {
     const t = await open(page(art('keep') + '<div id="slot"><img style="width: 240px;"></div>'));
     equal(await t.run(`var held = 0, lost = 0; [window, document].forEach((o) => { var add = o.addEventListener, drop = o.removeEventListener; o.addEventListener = function () { held++; add.apply(o, arguments); }; o.removeEventListener = function () { held--; drop.apply(o, arguments); }; });
