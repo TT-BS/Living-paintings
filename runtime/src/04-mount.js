@@ -35,6 +35,23 @@ LP.restContract = function (scene) {
     end = w[1]; return { start: w[0], end: w[1], index: i };
   });
 };
+/* What the page says about every canvas or button, or about every child of a figure, is not meant for ours. */
+LP.BARE = 'margin:0;border:0;padding:0;min-width:0;min-height:0;max-width:none;max-height:none;box-sizing:border-box;box-shadow:none;transform:none;animation:none;';
+/* The page's own rules count neighbours ("img + figcaption", ":last-child", "> * + *"), and an element of ours is one more.
+   So put it at the first of the given places where nothing beside the picture changes its style or size, or else at the first.
+   Styles are compared too, not only sizes, because the picture may be in a closed dialog or tab. */
+LP.TELLTALES = ('display position cssFloat order width height marginTop marginRight marginBottom marginLeft paddingTop paddingRight paddingBottom paddingLeft ' +
+  'borderTopWidth borderRightWidth borderBottomWidth borderLeftWidth borderTopLeftRadius borderBottomLeftRadius color backgroundColor opacity ' +
+  'fontSize fontWeight fontStyle textAlign transform gridColumnStart gridRowStart').split(' ');
+LP.tuckIn = function (node, parent, beside, places) {
+  var near = [parent, beside, beside.previousElementSibling, beside.nextElementSibling, parent.firstElementChild, parent.lastElementChild].filter(function (e, i, all) { return e && all.indexOf(e) === i; });
+  function seen() {
+    return near.map(function (e) { var s = getComputedStyle(e), r = e.getBoundingClientRect(); return [r.left, r.top, LP.TELLTALES.map(function (k) { return s[k]; })].join(); }).join();
+  }
+  var was = seen();
+  for (var i = 0; i < places.length; i++) { parent.insertBefore(node, places[i]); if (seen() === was) return; }
+  parent.insertBefore(node, places[0]);
+};
 LP.mount = function (target, scene, opts) {
   opts = opts || {};
   var el = typeof target === 'string' ? document.querySelector(target) : target;
@@ -65,9 +82,16 @@ LP.mount = function (target, scene, opts) {
   if (canvas !== el) {
     if (/^(static)?$/.test(getComputedStyle(el).position)) { el.style.position = 'relative'; ownsPosition = true; }      // '' while not in the page yet
     if (!el.style.aspectRatio && !(el.clientHeight > 4)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
-    canvas.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0';
-    // next to the image, not at the end: a link around the image keeps its clicks, and what the page lays over the image stays over it
-    canvas.setAttribute('aria-hidden', 'true'); fallback.parentNode.insertBefore(canvas, fallback.nextSibling);
+    canvas.style.cssText = LP.BARE + 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0;background:none;outline:0'; canvas.setAttribute('aria-hidden', 'true');
+    // Right after the image: a link around the image keeps its clicks, and what the page lays over the image stays over it. Before it would do too,
+    // unless the image has a background to cover the canvas with; and the end, unless something there lies over the image.
+    var css = getComputedStyle(fallback), r1 = fallback.getBoundingClientRect(), places = [fallback.nextSibling], free = r1.width > 0 && r1.height > 0;
+    if (css.backgroundColor === 'rgba(0, 0, 0, 0)' && css.backgroundImage === 'none') places.push(fallback);
+    for (var s = fallback.nextElementSibling; s; s = s.nextElementSibling) {
+      var r2 = s.getBoundingClientRect(); if (r2.left < r1.right - 1 && r2.right > r1.left + 1 && r2.top < r1.bottom - 1 && r2.bottom > r1.top + 1) free = false;
+    }
+    if (free) places.push(null);
+    LP.tuckIn(canvas, fallback.parentNode, fallback, places);
   }
   var mq = opts.motion !== 'force' && typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   var world = {
@@ -634,10 +658,13 @@ LP.mount = function (target, scene, opts) {
   function controls() {
     if (opts.controls === false || canvas === el) return;
     btn = document.createElement('button'); btn.type = 'button';
-    btn.style.cssText = 'position:absolute;right:8px;bottom:8px;width:30px;height:30px;border-radius:50%;border:0;background:rgba(20,20,20,.42);color:#fff;font:11px/30px system-ui,sans-serif;padding:0;cursor:pointer;opacity:.8;transition:opacity .25s';
+    btn.style.cssText = LP.BARE + 'text-indent:0;letter-spacing:0;position:absolute;right:8px;bottom:8px;width:30px;height:30px;border-radius:50%;background:rgba(20,20,20,.42);color:#fff;font:11px/30px system-ui,sans-serif;cursor:pointer;opacity:.8;transition:opacity .25s';
     var show = function () { btn.style.opacity = '1'; }, hide = function () { if (document.activeElement !== btn) btn.style.opacity = '.8'; };
     listen(el, 'pointerenter', show); listen(el, 'pointerleave', hide); listen(btn, 'focus', show); listen(btn, 'blur', hide);
-    listen(btn, 'click', function (e) { e.stopPropagation(); e.preventDefault(); if (userPaused) inst.play(); else inst.pause(); show(); }); el.appendChild(btn);
+    listen(btn, 'click', function (e) { e.stopPropagation(); e.preventDefault(); if (userPaused) inst.play(); else inst.pause(); show(); });
+    // last, so that it lies over all the page puts on the picture; at another place it takes a z-index for that
+    var top = canvas; while (top.parentNode !== el) top = top.parentNode;
+    LP.tuckIn(btn, el, top, [null, top.nextSibling, top]); if (btn.nextElementSibling) btn.style.zIndex = '1';
   }
   function initialize() {
     if (inst.disposed || inst.reduced || lost) { still(); return Promise.resolve(inst); }
@@ -698,7 +725,7 @@ LP.mount = function (target, scene, opts) {
     if (mq.addEventListener) listen(mq, 'change', onMq);
     else if (mq.addListener) { mq.addListener(onMq); removers.push(function () { mq.removeListener(onMq); }); }
   }
-  reset(); controls(); still(); wake(); inst.ready = initialize();
+  reset(); controls(); place(); still(); wake(); inst.ready = initialize();
   inst.ready.catch(function () {});      // already reported by fail(); a page that does not wait for it gets no second, unhandled error
   return inst;
 };

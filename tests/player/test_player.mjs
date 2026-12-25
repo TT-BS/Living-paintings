@@ -117,6 +117,19 @@ const tests = {
     equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title');
     equal(await t.run(`p = mount('#l'); await until(() => shows(p) === 'motion'); document.querySelector('#l button').click(); return [p.playing, location.hash]`), [false, ''], 'the button in a link pauses and does not follow it'); await t.close();
   },
+  'page rules that count neighbours, or style every child, notice neither canvas nor button': async () => {
+    const rules = { next: 'img + p { padding: 9px; color: red }', over: 'img + p { position: absolute; left: 0; bottom: 0 }', owl: '> * + * { margin-top: 20px } img + p { color: red }',
+      later: '> :not([hidden]) ~ :not([hidden]) { margin-top: 20px }', last: '> * { margin: 0 0 20px } > :last-child { margin-bottom: 0 }', notlast: '> :not(:last-child) { margin-bottom: 20px }',
+      nth: '> :nth-child(2) { color: red }', each: '> *, canvas, button { margin: 9px; max-width: 80%; min-height: 40px; border: 3px solid }' };
+    const css = Object.entries(rules).map(([k, r]) => r.split('}').slice(0, -1).map((x) => `.${k} ${x.trim().replace(/, (\w)/g, `, .${k} $1`)} }`).join('')).join('\n');
+    const body = Object.keys(rules).map((k) => `<div class="${k}" style="position:relative;width:200px"><img><p>One</p><p>Two</p></div><div class="${k}" style="width:200px;display:flow-root"><img></div>`).join('');
+    const t = await open(page(body, 'p { margin: 0 } img { width: 100%; display: block } ' + css), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 6000, deviceScaleFactor: 1, mobile: false }));
+    const [moved, places] = await t.run(`var all = [...document.querySelectorAll('div')], own = all.concat(...all.map((d) => [...d.children])), seen = () => own.map((e) => box(e) + getComputedStyle(e).color), was = seen(), changed = (when) => { var now = seen(); return own.filter((e, i) => now[i] !== was[i]).map((e) => when + ' ' + e.parentNode.className + ' ' + e.tagName); };
+      var ps = all.map((d) => mount(d)), out = changed('mounted');
+      var off = ps.map((p) => { var c = box(p.canvas), i = p.fallback, r = i.getBoundingClientRect(), b = parseFloat(getComputedStyle(i).borderLeftWidth), a = i.closest('div').querySelector('button').getBoundingClientRect(); return c === [r.x + b, r.y + b, r.width - 2 * b, r.height - 2 * b].map(Math.round).join() && Math.abs(r.right - b - 8 - a.right) < 1 && a.width === 30 && a.height === 30; });
+      all.forEach((d) => LivingPicture.unmount(d)); return [out.concat(changed('unmounted')), off.every(Boolean)]`);
+    equal([moved, places], [[], true], 'moved or restyled, canvas on the image and button in its corner'); await t.close();
+  },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
     equal(await t.run(`var d = document.createElement('div'); d.style.width = '240px'; d.innerHTML = '<img style="width:100%;display:block">'; d.firstChild.src = picture;
