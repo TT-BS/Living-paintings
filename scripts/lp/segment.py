@@ -332,20 +332,23 @@ def soften(rgb, mask, feather=1.0, radius=None):
 
 
 def _fading_edge(rgb, mask, a, r):
-    """Follow an edge that fades out farther than the feather reaches (a wet wash, a soft shadow).
+    """Follow an edge that fades out farther than the feather reaches (a wet wash, a soft or blurred edge).
 
     The feather stops r + 1 px outside the mask. Paint that fades on beyond it stays on the plate as a pale
     outline while the layer leaves with a cut edge. So outside the mask each pixel is placed on the line from the
     bare ground farther out to the solid paint inside; how far it has moved toward the paint is its coverage.
-    Nothing changes unless at least half of the outline still shows paint beyond the feather: a crisp edge keeps
-    exactly the alpha it had. Coverage must also exceed what the ground's own grain reads as, and it can only fall with
-    distance from the mask, so a neighbour of like colour a few px away is not taken along.
+    That alone is no proof of paint: a ring of in-between colour, a shadow, a glow or a graded ground beside a
+    crisp edge read as coverage too. So only the stretches of the outline whose coverage is one gradual fall are
+    followed (`_fading_stretches`), and everywhere else the alpha stays exactly as it was. Coverage must also
+    exceed what the ground's own grain reads as, and it can only fall with distance from the mask, so a neighbour
+    of like colour a few px away is not taken along.
     """
     R = 8 * r
     at = io.support(mask, 3 * R)
     m, P, a_in = mask[at], np.asarray(rgb[at], np.float32), a[at]
-    dout = ndi.distance_transform_edt(~m)
-    core = ndi.distance_transform_edt(m) > r + 1
+    dout, near = ndi.distance_transform_edt(~m, return_indices=True)
+    din = ndi.distance_transform_edt(m)
+    core = din > r + 1
     far = (dout > R) & (dout <= R + 2 * r + 3)
     band = (dout > 0) & (dout <= R)
     if not core.any() or not far.any() or not band.any():
@@ -359,23 +362,157 @@ def _fading_edge(rgb, mask, a, r):
     B = spread(P, wf) / nf[..., None]
     F = spread(P, wc) / nc[..., None]
     F -= B
-    t = ((P - B) * F).sum(-1) / np.maximum((F * F).sum(-1), 1e-4)
-    del B, F, P
-    t = io.gaussian(np.where(seen, np.clip(t, -1, 1), 0), 1.0)       # a fade is smooth; much of the grain is not
+    P = P - B                             # (a new array: P was the picture itself)
+    contrast = np.maximum((F * F).sum(-1), 1e-4)
+    raw = np.clip((P * F).sum(-1) / contrast, -1, 1.5)
+    # how far the bare ground's own texture strays from its mean, in any colour, as a part of paint against ground
+    rough = np.sqrt(np.maximum(spread((P * P).sum(-1) / contrast, wf) / nf, 0))
+    del B, F, P, contrast
+    t = io.gaussian(np.where(seen, np.clip(raw, -1, 1), 0), 1.0)     # a fade is smooth; much of the grain is not
     # The same measure on the bare ground itself says how much of it is only grain (or a neighbour: then it is large)
     noise = 2.5 * np.sqrt(np.maximum(spread(t * t, wf) / nf, 0)) + 0.01
-    seen &= band
-    tail = np.where(seen, np.clip(t, 0, 1) * io.smoothstep(1.0, 1.5, t / noise), 0).astype(np.float32)
-    beyond = seen & (dout > r + 1) & (dout <= r + 3)
-    if not beyond.any() or np.median(tail[beyond]) < 0.05:
+    tail = np.where(seen & band, np.clip(t, 0, 1) * io.smoothstep(1.0, 1.5, t / noise), 0).astype(np.float32)
+    del t, noise
+    fades = _fading_stretches(raw, tail, rough, seen, m, dout, din, near, r, R)
+    if fades is None:
         return a
     # only falling with distance from the mask: what rises again farther out is something else
-    limit, grown = np.maximum(tail, m), m.astype(np.float32)
+    limit, grown = np.maximum(tail * fades, m), m.astype(np.float32)
     for _ in range(R + 1):
         grown = np.minimum(limit, ndi.maximum_filter(grown, size=3))
     out = a.copy()
     out[at] = np.where(band, np.maximum(a_in, grown), a_in)
     return out
+
+
+def _fading_stretches(t, tail, rough, seen, m, dout, din, near, r, R):
+    """Where the outline truly fades: 0..1 for every pixel, read at its nearest outline pixel; None if nowhere.
+
+    One object can have a hard side and a fading one, so the outline is judged stretch by stretch. It is divided
+    into cells of R/2 px; a stretch is a cell with the eight around it. Every pixel from r + 1 px inside the mask
+    out to twice the ring the ground was read from belongs to the cell of its nearest outline pixel, and the
+    stretch's coverage is laid out against the distance from the mask, px by px, as the median of its pixels: a
+    step stays a step however the outline wanders, which a mean would blur into a ramp. `_one_fall` then says
+    whether that profile is a fade. A side fades, not a stretch here and there: a fading stretch counts only
+    where most of the stretches about it (5 x 5 cells) fade too.
+    """
+    c, kin, kout, nl = max(R // 2, 4), r + 1, R + 4 * r + 6, 56
+    K = kin + kout + 1
+    sd = np.where(m, 1 - din, dout)                  # 0, -1, ... going in from the outline pixel; 1, 2, ... going out
+    ys, xs = np.nonzero(seen & (sd > -kin - 0.5) & (sd < kout + 0.5))
+    if len(ys) == 0:
+        return None
+    ch, cw = m.shape[0] // c + 1, m.shape[1] // c + 1
+    cell = (near[0][ys, xs] // c) * cw + near[1][ys, xs] // c
+    order = np.argsort(cell, kind="stable")
+    ys, xs, cell = ys[order], xs[order], cell[order]
+    k = np.rint(sd[ys, xs]).astype(np.intp) + kin
+    # Only where some pixel just beyond the feather stands clear of the grain is there anything to follow.
+    just = (k > kin + r + 1) & (k <= kin + r + 3)
+    lit = np.bincount(cell[just & (tail[ys, xs] >= 0.05)], minlength=ch * cw).reshape(ch, cw) > 0
+    if not lit.any():
+        return None
+    lit = ndi.maximum_filter(lit, 3)
+
+    def stretch(v):                                  # a sum over each cell and the eight around it
+        return ndi.uniform_filter(v, 3, mode="constant") * 9.0
+    # what the ground's own texture reads as where the tail begins
+    grain = (stretch(np.bincount(cell[just], rough[ys[just], xs[just]], ch * cw).reshape(ch, cw))
+             / np.maximum(stretch(np.bincount(cell[just], minlength=ch * cw).reshape(ch, cw).astype(np.float64)), 1))
+    lv = np.clip((t[ys, xs] + 0.2) * 40, 0, nl - 1).astype(np.intp)          # levels 0.025 wide, -0.2 .. 1.2
+    fades = np.zeros((ch, cw), bool)
+    rows = max(1, 3000000 // (cw * K * nl) - 2)      # a few rows of cells at a time: the histograms are large
+    for y0 in range(0, ch, rows):
+        y1 = min(y0 + rows, ch)
+        if not lit[y0:y1].any():
+            continue
+        ya, yb = max(y0 - 1, 0), min(y1 + 1, ch)
+        lo, hi = np.searchsorted(cell, [ya * cw, yb * cw])
+        hist = np.zeros((yb - ya + 2, cw + 2, K, nl), np.float32)
+        hist[1:-1, 1:-1] = np.bincount(((cell[lo:hi] - ya * cw) * K + k[lo:hi]) * nl + lv[lo:hi],
+                                       minlength=(yb - ya) * cw * K * nl).reshape(yb - ya, cw, K, nl)
+        j = y0 - ya + 1
+        win = sum(hist[j + dy:j + dy + y1 - y0, 1 + dx:1 + dx + cw] for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+        del hist
+        win = win.reshape(-1, K, nl)
+        cum = np.cumsum(win, -1)
+        n = cum[..., -1]
+        i = np.minimum((cum < 0.5 * n[..., None]).sum(-1), nl - 1)
+        below = np.take_along_axis(cum, np.maximum(i - 1, 0)[..., None], -1)[..., 0] * (i > 0)
+        here = np.take_along_axis(win, i[..., None], -1)[..., 0]
+        p = -0.2 + (i + (0.5 * n - below) / np.maximum(here, 1)) / 40.0        # the median, straight across its level
+        del win, cum
+        fades[y0:y1] = _one_fall(p, grain[y0:y1].ravel(), n >= 5, r, R, kin).reshape(y1 - y0, cw)
+    used = np.bincount(cell, minlength=ch * cw).reshape(ch, cw) > 0             # the cells the outline runs through
+    fades &= lit & used
+    if not fades.any():
+        return None
+    score, used = fades.astype(np.float32), used.astype(np.float32)
+
+    def share(size):                                 # of the cells about a cell that the outline runs through
+        both = [ndi.uniform_filter(v, size, mode="constant") for v in (score, used)]
+        return both[0] / np.maximum(both[1], 1e-6)
+    score *= share(5) > 0.5
+    if not score.any():
+        return None
+    # neighbouring stretches blend into each other along the outline
+    return ndi.map_coordinates(share(3), [near[0] / c - 0.5 + 0.5 / c, near[1] / c - 0.5 + 0.5 / c], order=1,
+                               mode="nearest").astype(np.float32)
+
+
+def _one_fall(p, grain, enough, r, R, kin):
+    """Which coverage profiles are one gradual fall from the paint to the bare ground: a fading edge.
+
+    A row of p is a stretch of outline: its coverage px by px, from `kin` px inside the mask (column 0) outwards,
+    past the band that may be followed (R px) and the ring the ground was read from (2r + 3 px) to as far again.
+    `grain` is what the ground's own texture reads as there; `enough` says which columns hold enough pixels.
+    Every test keeps out something that is not a fade and was taken for one (see the tests' cases):
+    """
+    K = p.shape[1]
+    ring = kin + R + 1
+    ok = enough[:, kin:ring + r + 1].all(1)
+    for j in range(kin - 1, -1, -1):                 # a thin part has no depth; the picture's border has no far side
+        p[:, j] = np.where(enough[:, j], p[:, j], p[:, j + 1])
+    for j in range(ring + r + 1, K):
+        p[:, j] = np.where(enough[:, j], p[:, j], p[:, j - 1])
+    idx, rows = np.arange(K), np.arange(len(p))
+    e = np.where(idx < ring + 2 * r + 3, p, -1)                                # the profile as it falls going out,
+    e = np.maximum.accumulate(e[:, ::-1], 1)[:, ::-1]                          # as far as the ground's ring
+    top = np.where(e >= 0.85, idx, 0).max(1)                                   # the last px still solid paint
+    end = np.where(e < 0.10, idx, K).min(1)                                    # the first px that is ground
+    last = np.minimum(end, K - 1)
+    long = np.maximum(end - top, 1)
+    whole = (e[rows, top] - e[rows, last]) / long                              # the fall's mean rate, per px
+    zone = (idx >= top[:, None]) & (idx < end[:, None])
+    one = np.zeros_like(e)
+    one[:, 1:] = e[:, :-1] - e[:, 1:]
+    two = np.zeros_like(e)                                                     # the fall over 2 px: half the noise of 1
+    two[:, :-2] = np.where(zone[:, :-2] & zone[:, 1:-1], e[:, :-2] - e[:, 2:], 0)
+    left, right = np.maximum.accumulate(two, 1), np.maximum.accumulate(two[:, ::-1], 1)[:, ::-1]
+    half = 0.5 * (e[rows, top] + e[rows, last])
+    h = np.where(zone & (e >= half[:, None]), idx, 0).max(1)
+    halfway = (h + (e[rows, h] - half) / np.maximum(e[rows, h] - e[rows, np.minimum(h + 1, K - 1)], 1e-6) - top) / long
+    beyond = p[:, kin + r + 2]
+    return np.logical_and.reduce([
+        ok,
+        # There is paint just beyond the feather, and more of it than the ground's texture: on a brushy ground
+        # repainting the wider band costs more than the pale outline it would remove.
+        beyond >= 0.05, grain <= beyond,
+        # Just inside the mask the paint is mostly there (not: the selection's edge runs through a graded ground).
+        # It falls from the mask on, not after a plateau (a rim of like colour), and eases into the fall: no step
+        # down from the solid paint (a crisp edge, then a ramp: a filled hole beside it, a glow).
+        e[:, 0] >= 0.4, top <= kin + r + 1,
+        np.where(idx <= top[:, None] + 1, one, 0).max(1) < np.maximum(1.5 * whole, 0.08),
+        # No part of it is twice as steep as the whole (a step with a tail: a crisp edge on a shadow or a graded
+        # ground), and half of it is done about halfway out (early: a step first; late: a plateau first).
+        0.5 * two.max(1) <= 2.0 * whole, (halfway >= 0.3) & (halfway <= 0.6),
+        # It has one steepest place, not two with a flat between (a ring of in-between colour), and never rises again.
+        ~(zone[:, :-2] & zone[:, 1:-1] & (two < 0.5 * np.minimum(left, right))[:, :-2]).any(1),
+        np.where(idx < ring, e - p, 0).max(1) <= 0.08,
+        # It is over well inside the band, with hardly anything left beyond, and the ground past it is level: a
+        # ground that goes on changing is graded, or the fade is not over, and neither can be told from paint.
+        end <= ring - r - 2, np.where((idx >= end[:, None]) & (idx < ring), p, 0).sum(1) * whole <= 0.06,
+        np.abs(p[:, ring:ring + 2 * r + 3].mean(1) - p[:, ring + 2 * r + 3:].mean(1)) <= 0.04])
 
 
 def shade_match(rgb, samples, tolerance=0.20):

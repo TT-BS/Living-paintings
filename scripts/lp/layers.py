@@ -17,7 +17,7 @@ from . import imgops as io
 from . import inpaint, segment
 
 
-CUT_VERSION = 18     # a tone key leaves the grain of the ground; a feather follows a fading edge
+CUT_VERSION = 19     # a feather follows a fading edge stretch by stretch, and not a ring, a shadow or a graded ground
 _CONTEXT = {"plan_dir": None}     # set by build(), so mask parts resolve their image beside the plan
 
 

@@ -187,6 +187,64 @@ class Selection(unittest.TestCase):
             else:
                 self.assertEqual(float(a[out > 3].max()), 0.0)
 
+    @staticmethod
+    def _painted(ground, *coats):
+        """A 120 x 160 picture: `ground` (a colour or a picture), then (coverage, colour) coats, the last on top."""
+        img = np.broadcast_to(np.asarray(ground, np.float32), (120, 160, 3))
+        for cover, colour in coats:
+            img = img * (1 - cover[..., None]) + np.asarray(colour, np.float32) * cover[..., None]
+        return img
+
+    def test_a_ring_a_shadow_or_a_graded_ground_is_not_a_fading_edge(self):
+        """Each of these went with the disc at 0.3 to 0.7 alpha while coverage beyond the feather was all it took."""
+        y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+        far = np.hypot(x - 80, y - 60)
+        disc = lambda radius: np.clip(radius + 0.5 - far, 0, 1)
+        soft = ndi.gaussian_filter((far < 26).astype(np.float32), 6)
+        paper, green, dark, red = (0.92, 0.9, 0.86), (0.27, 0.43, 0.24), (0.16, 0.14, 0.15), (0.47, 0.24, 0.2)
+        cream, moon = (0.98, 0.96, 0.92), (0.98, 0.96, 0.78)
+        sky = np.float32((0.16, 0.24, 0.47)) + np.clip((y - 20) / 80, 0, 1)[..., None] * np.float32((0.82, 0.64, 0.27))
+        cases = {
+            "petals round a flower's centre": (green, (disc(28), (0.94, 0.84, 0.47)), (disc(20), cream)),
+            "an iris round a pupil": (cream, (disc(30), (0.59, 0.41, 0.24)), (disc(20), (0.12, 0.1, 0.09))),
+            "a contour line": (cream, (disc(23), (0.08, 0.08, 0.08)), (disc(20), (0.78, 0.2, 0.16))),
+            "bands of colour": (green, (disc(32), (0.67, 0.59, 0.39)), (disc(28), (0.78, 0.71, 0.51)),
+                                (disc(24), (0.9, 0.82, 0.67)), (disc(20), cream)),
+            "a graded sky": (sky, (disc(20), (0.59, 0.47, 0.43))),
+            "a soft shadow": (paper, (soft * 0.6, dark), (disc(20), dark)),
+            "a glow": ((0.08, 0.1, 0.2), (soft * 0.5, moon), (disc(20), moon)),
+            "a crisp edge, then a ramp": (paper, (0.85 * np.clip(1 - (far - 20) / 14, 0, 1), red), (disc(20), red)),
+        }
+        mask = disc(20) > 0.5
+        out = ndi.distance_transform_edt(~mask)
+        for name, coats in cases.items():
+            img = self._painted(*coats)
+            for blur in (0.0, 1.0):                      # as painted, and as a slightly soft photo of it
+                with self.subTest(name, blur=blur):
+                    a = segment.soften(ndi.gaussian_filter(img, (blur, blur, 0)) if blur else img, mask, 1.0)
+                    self.assertEqual(float(a[out > 3].max()), 0.0)          # a feather of 1 reaches 3 px, and no more
+
+    def test_a_hard_side_and_a_fading_side_of_one_object(self):
+        y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+        disc = (np.hypot(x - 80, y - 60) < 32).astype(np.float32)
+        truth = np.where(x < 96, ndi.gaussian_filter(disc, 0.5), ndi.gaussian_filter(disc, 5.0))    # a third fades
+        ground, paint = self._ground((0.92, 0.9, 0.84), 0.012, 4), self._ground((0.6, 0.22, 0.36), 0.03, 5)
+        img = paint * truth[..., None] + ground * (1 - truth[..., None])
+        a = segment.soften(img, truth > 0.5, 1.0)
+        out = ndi.distance_transform_edt(truth <= 0.5)
+        ring = (out > 5) & (out <= 7)
+        self.assertEqual(float(a[(out > 3) & (x < 84)].max()), 0.0)                 # the hard side keeps its feather
+        self.assertGreater(truth[ring & (x > 108)].mean(), 0.1)
+        self.assertLess(np.abs(a - truth)[ring & (x > 108)].mean(), 0.05)           # the fading side is followed
+
+    def test_a_brushy_ground_keeps_the_feather(self):
+        """Repainting a wider band of strong brushwork costs more than the pale outline it would remove."""
+        y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+        truth = ndi.gaussian_filter((np.hypot(x - 80, y - 60) < 32).astype(np.float32), 5.0)
+        ground, paint = self._ground((0.5, 0.55, 0.5), 0.12, 4), self._ground((0.6, 0.22, 0.36), 0.03, 5)
+        a = segment.soften(paint * truth[..., None] + ground * (1 - truth[..., None]), truth > 0.5, 1.0)
+        self.assertEqual(float(a[ndi.distance_transform_edt(truth <= 0.5) > 3].max()), 0.0)
+
 
 class Watermark(unittest.TestCase):
     def test_median_on_tiles_equals_the_plain_filter(self):
