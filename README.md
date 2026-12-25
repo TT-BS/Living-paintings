@@ -121,7 +121,7 @@ fetch('art/scene.json').then(r => r.json()).then(scene => {
 </script>
 ```
 
-原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。请让服务器对 `.js` 和 `.json` 开启 gzip 或 brotli：播放器脚本约 128 KB，压缩后约 40 KB。图层可以用 `bundle --format lossless` 打包得更小，像素不变。细节见 `references/embedding.md`。
+原图 `<img>` 既是加载前和出错时的回退，也是“减少动态效果”时显示的画面。组件卸载时调用 `LivingPicture.unmount(element)`。请让服务器对 `.js` 和 `.json` 开启 gzip 或 brotli：播放器脚本约 138 KB，压缩后约 44 KB。图层可以用 `bundle --format lossless` 打包得更小，像素不变。细节见 `references/embedding.md`。
 
 ### 之后怎么调
 
@@ -223,6 +223,7 @@ scripts/
 runtime/src/                 网页播放器源码，打包时拼成 living-picture.js
 references/                  读画、切层、运动词汇、检查（含常见失误清单）、照片拉正、网页接入、安装与调用、Mac 功能
 tests/core/                  核心工具的快速测试（python3 -m unittest discover -s tests/core）
+tests/player/                播放器在网页里的行为测试（node tests/player/test_player.mjs，需 Node 22 和 Chrome）
 tests/photo/                 照片拉正的独立基准：模拟手机照片和真值，给校正打分
 workflows/                   多幅画并行处理的工作流
 examples/night-house/        一张脚本画出的小图的完整示例（plan、scene 都在）

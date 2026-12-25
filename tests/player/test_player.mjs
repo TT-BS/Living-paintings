@@ -1,0 +1,192 @@
+#!/usr/bin/env node
+/* The player inside a page: how it starts, stops, fails, shares the page and leaves it again.
+ *
+ *   node tests/player/test_player.mjs [part of a test name]
+ *
+ * Needs Node 22+ and Chrome/Chromium (CHROME_PATH, as for scripts/capture.mjs); no packages, no network, no picture files:
+ * a tiny two-layer scene is painted in the page. What frames look like is not tested here (the example capture does that).
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const src = fileURLToPath(new URL('../../runtime/src/', import.meta.url));
+const player = fs.readdirSync(src).filter((f) => f.endsWith('.js')).sort().map((f) => fs.readFileSync(path.join(src, f), 'utf8')).join('\n');
+
+// a 240 x 160 picture: a plain ground and a swaying leaf. mount('#id') is what a page would do.
+const fixture = `
+function paint(w, h, draw) { var c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d')); return c.toDataURL(); }
+function ground(x) { x.fillStyle = '#235'; x.fillRect(0, 0, 240, 160); x.fillStyle = '#efc'; x.fillRect(0, 0, 40, 160); }
+function leaf(x) { x.fillStyle = '#c42'; x.fillRect(20, 10, 20, 80); }
+var assets = { ground: paint(240, 160, ground), leaf: paint(60, 100, leaf) };
+var picture = paint(240, 160, function (x) { ground(x); x.translate(100, 40); leaf(x); });
+function scene() { return { size: [240, 160], seed: 3, camera: { travel: 0.03, drift: 0.5 }, wind: { breeze: 0.3 }, layers: [
+  { id: 'ground', src: 'ground', depth: 0.8, rect: [0, 0, 240, 160] },
+  { id: 'leaf', src: 'leaf', depth: 0.3, rect: [100, 40, 60, 100], motion: [{ type: 'sway', preset: 'plant', root: [130, 130] }] }] }; }
+document.querySelectorAll('img').forEach(function (i) { i.src = picture; });
+var unhandled = 0; addEventListener('unhandledrejection', function () { unhandled++; });
+function mount(at, more) { return LivingPicture.mount(at, scene(), Object.assign({ assets: assets, onError: function () {} }, more)); }
+function box(e) { var r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(); }
+function shows(p) { return p.canvas.style.opacity === '1' ? 'motion' : getComputedStyle(p.fallback).objectPosition === '50% 50%' && getComputedStyle(p.fallback).visibility === 'visible' ? 'image' : 'nothing'; }
+function until(f) { return new Promise(function (ok, fail) { var t = performance.now(); (function look() { if (f()) ok(true); else if (performance.now() - t > 12000) fail(new Error('waited in vain for ' + f)); else setTimeout(look, 20); })(); }); }
+function wait(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
+`;
+const page = (body, css) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>body{margin:0}${css || ''}</style>${body}<script src="/player.js"></script><script src="/fixture.js"></script>`;
+const art = (id, style) => `<div id="${id}" style="${style || 'width:240px'}"><img alt="A leaf" style="width:100%;height:auto;display:block"></div>`;
+
+let served = '', headers = {};
+const server = http.createServer((q, r) => {
+  const js = { '/player.js': player, '/fixture.js': fixture, '/start.js': 'var P = mount("#a");' }[q.url];
+  if (q.url === '/layer') { r.writeHead(500); r.end(); return; }
+  r.writeHead(200, Object.assign({ 'content-type': js ? 'text/javascript' : 'text/html' }, headers)); r.end(js || served);
+});
+await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+
+const chrome = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => p && fs.existsSync(p));
+if (!chrome) { console.error('No Chrome found. Set CHROME_PATH.'); process.exit(2); }
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'lp-test-'));
+const child = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--use-mock-keychain', '--password-store=basic',
+  '--disable-features=MacAppCodeSignClone', '--disable-extensions', '--disable-background-networking', '--ignore-gpu-blocklist', '--enable-unsafe-swiftshader', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+process.on('exit', () => { child.kill('SIGKILL'); for (let i = 0; i < 20; i++) try { fs.rmSync(profile, { recursive: true, force: true }); break; } catch (e) { /* Chrome is still letting go of it */ } });
+const port = await new Promise((ok, fail) => {
+  let said = ''; child.on('exit', () => fail(new Error('Chrome exited early: ' + said.slice(-300))));
+  child.stderr.on('data', (d) => { said += d; const m = said.match(/listening on ws:\/\/[^:]+:(\d+)/); if (m) ok(m[1]); });
+});
+
+// a fresh tab: { run(expression), send(method, params) }
+async function open(html, setup) {
+  const t = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
+  const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise((ok) => { ws.onopen = ok; });
+  let n = 0; const waiting = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); const w = waiting.get(m.id); if (w) { waiting.delete(m.id); m.error ? w[1](new Error(m.error.message)) : w[0](m.result); } };
+  const send = (method, params) => new Promise((ok, fail) => { waiting.set(++n, [ok, fail]); ws.send(JSON.stringify({ id: n, method, params: params || {} })); });
+  const run = async (expression) => {
+    const r = await send('Runtime.evaluate', { expression: `(async () => { ${expression} })()`, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result.value;
+  };
+  await send('Page.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 600, height: 500, deviceScaleFactor: 1, mobile: false });
+  if (setup) await setup(send);
+  served = html;
+  await send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+  for (let i = 0; i < 200 && !(await run('return typeof mount === "function" && document.readyState === "complete"').catch(() => false)); i++) await new Promise((ok) => setTimeout(ok, 25));
+  return { send, run, close: () => { ws.close(); return fetch(`http://127.0.0.1:${port}/json/close/${t.id}`); } };
+}
+function equal(got, want, what) { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`); }
+
+const tests = {
+  'the moving picture covers exactly the image, whatever the page does with it': async () => {
+    const layouts = {
+      figure: '<figure id="figure" style="margin:20px;padding:15px;width:300px;border:1px solid"><img style="width:100%;display:block"><figcaption>Two<br>lines</figcaption></figure>',
+      cover: '<div id="cover" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:cover;object-position:20% 50%"></div>',
+      contain: '<div id="contain" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:contain"></div>',
+      centred: '<div id="centred" style="width:500px;height:100px;text-align:center"><img style="max-height:100%"></div>',
+      framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>' };
+    const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1200, deviceScaleFactor: 1, mobile: false }));
+    for (const k in layouts) {
+      const [edge, img, canvas, look] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
+        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition]; p.pause(); return r`);
+      const [x, y, w, h] = img.split(',').map(Number);
+      equal([canvas, look], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true], k);
+    }
+    await t.close();
+  },
+  'a link around the image and a title over it keep working': async () => {
+    const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div>'));
+    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title'); await t.close();
+  },
+  'mounted before it is in the page, or while hidden': async () => {
+    const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
+    equal(await t.run(`var d = document.createElement('div'); d.style.width = '240px'; d.innerHTML = '<img style="width:100%;display:block">'; d.firstChild.src = picture;
+      var p = mount(d); await p.ready; document.body.appendChild(d); await until(() => shows(p) === 'motion'); var q = mount('#b'); await q.ready; await wait(100); var before = q.playing;
+      document.querySelector('#w').style.display = ''; await until(() => shows(q) === 'motion'); return [box(p.canvas) === box(p.fallback), before, q.playing, box(q.canvas) === box(q.fallback)]`), [true, false, true, true], 'attached, hidden, shown'); await t.close();
+  },
+  'a screen reader finds the description while it moves; the button follows the state': async () => {
+    const t = await open(page(art('a')));
+    const names = async () => (await t.send('Accessibility.getFullAXTree')).nodes.filter((n) => !n.ignored && ['image', 'button'].includes(n.role?.value)).map((n) => n.name.value);
+    await t.run(`window.p = mount('#a'); await until(() => shows(p) === 'motion')`); equal(await names(), ['A leaf', 'Pause motion'], 'playing');
+    equal(await t.run(`document.querySelector('button').click(); return [p.playing, shows(p)]`), [false, 'image'], 'paused'); equal(await names(), ['A leaf', 'Play motion'], 'paused');
+    await t.run(`p.play(); await until(() => shows(p) === 'motion')`);
+    await t.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    equal(await t.run(`await until(() => p.reduced); return [p.playing, shows(p), p.world.layers.length]`), [false, 'image', 0], 'reduced motion'); equal(await names(), ['A leaf'], 'reduced motion');
+    await t.send('Emulation.setEmulatedMedia', { features: [] });
+    equal(await t.run(`return [await until(() => shows(p) === 'motion'), p.playing]`), [true, true], 'motion allowed again'); await t.close();
+  },
+  'no WebGL, a broken shader, a missing layer: the image stays, without a useless button or a second error': async () => {
+    const t = await open(page(art('a') + art('b') + art('c')));
+    equal(await t.run(`var keep = HTMLCanvasElement.prototype.getContext, compile = WebGLRenderingContext.prototype.shaderSource, out = [];
+      function state(p) { return [shows(p), p.playing, !!p.error, p.fallback.parentNode.querySelector('button').style.display]; }
+      HTMLCanvasElement.prototype.getContext = function (k) { return /webgl/.test(k) ? null : keep.apply(this, arguments); };
+      var p = mount('#a'); await until(() => p.error); out.push(state(p)); HTMLCanvasElement.prototype.getContext = keep;
+      WebGLRenderingContext.prototype.shaderSource = function (s, text) { compile.call(this, s, text + ' broken'); };
+      p = mount('#b'); await until(() => p.error); out.push(state(p)); WebGLRenderingContext.prototype.shaderSource = compile;
+      p = mount('#c', { assets: { ground: assets.ground, leaf: '/layer' } }); await until(() => p.error); out.push(state(p)); await wait(50); return out.concat(unhandled)`),
+    [...Array(3).fill(['image', false, true, 'none']), 0], 'failures'); await t.close();
+  },
+  'a lost graphics context gives the image back, a restored one the motion': async () => {
+    const t = await open(page(art('a')));
+    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); var x = p.canvas.getContext('webgl').getExtension('WEBGL_lose_context');
+      x.loseContext(); await until(() => !p.playing); var lost = shows(p); await wait(50); x.restoreContext(); return [lost, await until(() => shows(p) === 'motion'), p.playing]`), ['image', true, true], 'lost, restored'); await t.close();
+  },
+  'nothing runs while the tab is hidden or the picture is out of sight, and it goes on where it was': async () => {
+    const t = await open(page(art('a') + '<div style="height:4000px"></div>'));
+    equal(await t.run(`var p = mount('#a'), out = []; await until(() => p.world.time > 0.2);
+      async function away(leave, back) { leave(); await until(() => !p.playing); var n = p.renders, s = p.world.time; await wait(500); var idle = p.renders === n && p.world.time === s; back(); await until(() => p.renders > n); out.push(idle, p.world.time - s < 0.15); }
+      function hide(h) { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); }
+      await away(() => hide(true), () => hide(false)); await away(() => scrollTo(0, 3000), () => scrollTo(0, 0)); return out`), [true, true, true, true], 'idle, no jump'); await t.close();
+  },
+  'many pictures on a page: those in view always play': async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => 'm' + i), t = await open(page(ids.map((i) => art(i, 'width:240px;margin:0 0 60px')).join('')));
+    equal(await t.run(`var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = []; await Promise.all(ps.map((p) => p.ready));
+      function seen() { return ps.filter((p) => { var r = p.canvas.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }); }
+      for (var y of [0, 99999, 0]) { scrollTo(0, y); await wait(100); out.push(await until(() => seen().length > 1 && seen().every((p) => p.playing && shows(p) === 'motion')), ps.filter((p) => p.world.G).length <= 6); }
+      return out.concat(ps.filter((p) => p.error).length)`), [...Array(6).fill(true), 0], 'in view, contexts held'); await t.close();
+  },
+  'mounting and unmounting over and over leaves nothing behind': async () => {
+    const t = await open(page(art('keep') + '<div id="slot"><img style="width: 240px;"></div>'));
+    equal(await t.run(`var held = 0, lost = 0; [window, document].forEach((o) => { var add = o.addEventListener, drop = o.removeEventListener; o.addEventListener = function () { held++; add.apply(o, arguments); }; o.removeEventListener = function () { held--; drop.apply(o, arguments); }; });
+      var k = mount('#keep'); await until(() => shows(k) === 'motion'); k.canvas.addEventListener('webglcontextlost', () => lost++); var slot = document.querySelector('#slot'), was = slot.outerHTML, h = held;
+      for (var i = 0; i < 5; i++) { var p = mount(slot); await p.ready; var g = p.canvas.getContext('webgl'); LivingPicture.unmount(slot); if (!g.isContextLost()) held += 100; }
+      await wait(100); return [lost, k.playing, held - h, LivingPicture.instances.length, slot.outerHTML.replace(' style=""', '') === was]`), [0, true, 0, 1, true], 'neighbour, listeners (and 100 for each context kept), instances, markup'); await t.close();
+  },
+  'a finger that scrolls the page is not a touch of the picture': async () => {
+    const t = await open(page(art('a', 'width:100%') + '<div style="height:3000px"></div>'), async (send) => {
+      await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 700, deviceScaleFactor: 2, mobile: true }); await send('Emulation.setTouchEmulationEnabled', { enabled: true }); });
+    const touch = (type, y) => t.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: 200, y }] }), taps = 'return p.world.events.filter((e) => e.type === "tap").length';
+    await t.run(`window.p = mount('#a'); await until(() => shows(p) === 'motion')`);
+    await touch('touchStart', 200); for (let i = 1; i <= 10; i++) { await touch('touchMove', 200 - i * 10); await new Promise((ok) => setTimeout(ok, 16)); } await touch('touchEnd');
+    equal([await t.run('return await until(() => scrollY > 20)'), await t.run(taps)], [true, 0], 'scrolled, taps');
+    await t.run('scrollTo(0, 0); await wait(100)'); await touch('touchStart', 100); await touch('touchEnd'); equal(await t.run('await wait(50); ' + taps), 1, 'a real tap'); await t.close();
+  },
+  'paper gets the still image': async () => {
+    const t = await open(page(art('a')));
+    await t.run(`window.p = mount('#a'); await until(() => shows(p) === 'motion'); addEventListener('beforeprint', () => { window.printed = shows(p); })`); await t.send('Page.printToPDF');
+    equal(await t.run(`return [window.printed, await until(() => p.playing && shows(p) === 'motion')]`), ['image', true], 'printed, then goes on'); await t.close();
+  },
+  'a capture larger than the browser can draw is refused, not cropped': async () => {
+    const t = await open(page(art('a')));
+    equal(await t.run(`var p = mount('#a'), size = (u) => new Promise((ok) => { var i = new Image(); i.onload = () => ok(i.width + 'x' + i.height); i.src = u; }); await p.ready;
+      p.fixedSize = [480, 320]; p.seek(1); var out = [await size(p.snapshot())]; p.fixedSize = [40000, 30]; try { out.push(await size(p.snapshot())); } catch (e) { out.push(/cannot draw 40000x30/.test(e.message)); } return out`), ['480x320', true], 'captures'); await t.close();
+  },
+  'a strict Content-Security-Policy': async () => {
+    headers = { 'content-security-policy': "default-src 'self'; img-src 'self' data:" };
+    try {
+      const t = await open('<!doctype html><div id="a"><img></div><script src="/player.js"></script><script src="/fixture.js"></script><script src="/start.js"></script>');
+      equal(await t.run(`return [await until(() => shows(P) === 'motion'), box(P.canvas) === box(P.fallback)]`), [true, true], 'plays'); await t.close();
+    } finally { headers = {}; }
+  }
+};
+
+let failed = 0; const began = Date.now();
+for (const name in tests) {
+  if (process.argv[2] && !name.includes(process.argv[2])) continue;
+  const t0 = Date.now();
+  try { await tests[name](); console.log(`ok    ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`); }
+  catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.message}`); }
+}
+console.log(failed ? `${failed} failed` : `all passed in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+process.exit(failed ? 1 : 0);
