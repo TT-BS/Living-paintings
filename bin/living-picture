@@ -26,6 +26,7 @@ import datetime
 import difflib
 import fcntl
 import filecmp
+import functools
 import glob
 import hashlib
 import json
@@ -737,9 +738,9 @@ NOTES_PENDING = """# 工作笔记：{stem}
 BEFORE = "开始前这里已有的文件（名称和指纹，供下次运行核对）"
 # What the placeholder tells a reader to do. The first says that the run which wrote it held the folder's lock (lock_job),
 # so once the lock is free that run is over, as far as this machine can tell: in a synced folder, and on some shares, a
-# lock is known only to the machine that took it. So the placeholder also names the machine (host), and only there is the
-# run over at once. The second is what versions without the lock wrote, and what is still written on a disk that has no
-# locks: nobody can tell from outside whether such a run is alive.
+# lock is known only to the machine that took it. So the placeholder also says which machine that is (machine_note), and
+# only there is the run over at once (doubt). The second is what versions without the lock wrote, and what is still
+# written on a disk that has no locks: nobody can tell from outside whether such a run is alive.
 LOCKED_THEN = "在同一台机器上再运行一次同样的命令即可，上次留下的会自动清理"
 BY_HAND_THEN = "确认没有别的运行在用这个目录，删掉本文件再运行一次"
 PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n"
@@ -750,17 +751,49 @@ MADE = ("look.jpg", "clean.png", "clean-review.jpg", RECT, RECT_REVIEW)  # besid
 MOVING = "moving.json"  # in the hidden folder: what is being moved into the job, so that it can be taken back
 
 
-def host():
-    """This machine's name, or "" when it has none of its own. It goes into the placeholder and nowhere else: not into a
-    message, the JSON or the finished notes."""
-    name = re.sub(r"[^\w.-]+", "-", os.uname().nodename)
-    return "" if name.split(".")[0].lower() in ("", "localhost") else name
+def hardware_id():
+    """What tells this machine from others for good, whatever the network calls it at the moment: the platform UUID on a
+    Mac, /etc/machine-id on Linux; "" when it has none to read (many containers). Copies of one virtual machine or
+    container image that were left with the same machine-id cannot be told apart by it."""
+    if sys.platform == "darwin":
+        said = probe(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], timeout=5)[1]
+        m = re.search(r'"IOPlatformUUID" = "([\w-]{16,})"', said)
+    else:
+        m = re.match(r"([0-9a-f]{32})\s*$", read_text("/etc/machine-id"))
+    return m.group(1) if m else ""
 
 
-def over_here(text):
-    """Whether the run that wrote this placeholder locked the folder on this machine: with the lock free, it is over."""
-    m = re.search(r"^<!-- %s（[^）\n]*，机器 ([^）\n]+)）。.*%s" % (PENDING, LOCKED_THEN), text, re.M)
-    return bool(m) and m.group(1) == host()
+@functools.lru_cache(None)
+def machines():
+    """The names this machine goes by in a placeholder, the surest first: "#" and a short salted hash of its hardware_id,
+    then its node name; neither when it has none of its own. They go nowhere else: not into a message, the JSON or the
+    finished notes."""
+    uid, node = hardware_id(), re.sub(r"[^\w.-]+", "-", os.uname().nodename)
+    return (["#" + hashlib.sha256(("living-picture new " + uid).encode()).hexdigest()[:12]] if uid else []) + \
+        ([node] if node.split(".")[0].lower() not in ("", "localhost") else [])
+
+
+def machine_note():
+    return "，机器 " + machines()[0] if machines() else "，这台机器没有可识别的编号或名称"
+
+
+def doubt(text, lock):
+    """Why it cannot be told whether the run that wrote this placeholder is over; "" when it can: that run had locked the
+    folder on this machine, and now this one has the lock."""
+    if lock is None:
+        return "this disk has no file locks"
+    m = re.search(r"^<!-- %s（[^，）\n]*(?:，机器 ([^）\n]+)|，[^）\n]*)?）。.*%s" % (PENDING, LOCKED_THEN), text, re.M)
+    if not m:
+        return "it was started by an older version, or where the folder has no file locks"
+    there, here = m.group(1), machines()
+    if there in here or not (there or here):
+        return ""
+    if not there:
+        return "it was started on a machine without an id or name to know it by, which may be this one or another"
+    if there[0] != "#":
+        return "it was started under another machine name: on another machine, or on this one before its name changed"
+    return "it was started on another machine" + (
+        "" if here and here[0][0] == "#" else ", or on this one, whose machine id cannot be read now")
 
 
 def is_pending(text):
@@ -958,12 +991,12 @@ def job_state(job):
             "rectified": (rec[-1][0], ORIGIN[rec[-1][1]]) if rec else None}
 
 
-def held_message(job, st, sha):
+def held_message(job, st, sha, lock):
     if st["pending"]:
         return ("another `living-picture new` is preparing %s, or one stopped there before finishing (notes.md is still "
-                "its placeholder, for %s), and which of the two cannot be told here (it was started on another "
-                "machine or by an older version, or this disk has no file locks); if no run is working there, on any "
-                "machine that shares the folder, move that notes.md away and run again" % (job, st["source"]))
+                "its placeholder, for %s), and which of the two cannot be told here (%s); if no run is working there, on any "
+                "machine that shares the folder, move that notes.md away and run again"
+                % (job, st["source"], doubt(st["text"], lock) or "it has only just begun"))
     where = "%s already holds a job (%s)" % (job, ", ".join(st["held"]))
     if not st["sha256"]:
         return where + " whose picture cannot be confirmed: its notes.md has no sha256 line"
@@ -1330,7 +1363,7 @@ def cmd_new(argv):
     # Every refusal comes before the first change, so that "Nothing was changed" is true wherever it is said.
     folders, cleared = hidden_folders(job), None
     if st and st["pending"] and lock is not None and (
-            over_here(st["text"]) or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
+            not doubt(st["text"], lock) or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
         before = stood_before(st["text"])
         own = not_from_new(job, folders, before)
         if own:
@@ -1355,8 +1388,8 @@ def cmd_new(argv):
     leftover = folders if folders and lock is not None and idle(folders) > UNLOCKED_IDLE else []
     if st and not a.reprepare:
         if st["pending"]:
-            die(held_message(job, st, sha) + ". Nothing was changed.")
-        die(held_message(job, st, sha) + ". Nothing was changed. Continue that job%s, or choose another --job." % (
+            die(held_message(job, st, sha, lock) + ". Nothing was changed.")
+        die(held_message(job, st, sha, lock) + ". Nothing was changed. Continue that job%s, or choose another --job." % (
             " (or redo its working copy with --reprepare)" if st["sha256"] == sha else " only if it is yours"))
     taken = [n for n in MADE if os.path.lexists(os.path.join(job, n))]
     if taken and not a.reprepare:
@@ -1365,7 +1398,7 @@ def cmd_new(argv):
     if a.reprepare and not st:
         die("%s holds no job to re-prepare (no notes.md or work/picture.png); drop --reprepare to start one" % job)
     if a.reprepare and (st["pending"] or st["sha256"] != sha):
-        die(held_message(job, st, sha) + ". --reprepare only redoes the working copy of a job for this same picture.")
+        die(held_message(job, st, sha, lock) + ". --reprepare only redoes the working copy of a job for this same picture.")
     for d in (os.path.join(HOME, "Library", "Mobile Documents"), os.path.join(HOME, "Library", "CloudStorage")):
         if inside(job, d):
             warnings.append("the job folder is inside %s: a sync service will upload what is written there" % tilde(d))
@@ -1487,7 +1520,7 @@ def cmd_new(argv):
 
     date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     claim = NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha,
-                                 host="，机器 " + host() if host() else "", then=BY_HAND_THEN if lock is None else LOCKED_THEN,
+                                 host=machine_note(), then=BY_HAND_THEN if lock is None else LOCKED_THEN,
                                  mark_before=BEFORE, before=json.dumps(standing(job)).replace(">", "\\u003e"))
     tmp, claimed = None, False
     try:
@@ -1497,7 +1530,7 @@ def cmd_new(argv):
             write_text(notes, claim, new=True)
         except FileExistsError:
             st = job_state(job)
-            die((held_message(job, st, sha) if st else "another run claimed %s a moment ago" % job) +
+            die((held_message(job, st, sha, lock) if st else "another run claimed %s a moment ago" % job) +
                 (". Nothing was changed; choose another --job." if not cleared else
                  ". Choose another --job. Before that, %s." % cleared))
         claimed = True
