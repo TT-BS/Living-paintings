@@ -75,21 +75,22 @@ class _Parser(errors.Parser):
         _fail(msg)
 
 
-def _at_least(low, kind=int, above=False):
-    """An argparse type: a number not below low (above low if `above`)."""
+def _at_least(low, kind=int):
+    """An argparse type: a number not below low. Where 0 has always meant "choose for me", low is 0."""
     def read(text):
         try:
             v = kind(text)
         except ValueError:
             raise argparse.ArgumentTypeError("%r is not a%s number" % (text, " whole" if kind is int else ""))
-        if not (v > low if above else v >= low):
-            raise argparse.ArgumentTypeError("%s: must be %s %g" % (text, "more than" if above else "at least", low))
+        if not v >= low:
+            raise argparse.ArgumentTypeError("%s: must be at least %g" % (text, low))
         return v
     return read
 
 
-def _given(option, text, like):
-    """The JSON given to an option, checked against an example of its shape: [[x, y], ...] and the like."""
+def _given(option, text, like, none=False):
+    """The JSON given to an option, checked against an example of its shape: [[x, y], ...] and the like, with at least as
+    many entries. none: an empty list will do as well."""
     def fits(v, e):
         if isinstance(e, list):
             return isinstance(v, list) and len(v) >= len(e) and all(fits(x, e[min(i, len(e) - 1)]) for i, x in enumerate(v))
@@ -98,7 +99,7 @@ def _given(option, text, like):
         v = json.loads(text)
     except ValueError:
         v = None
-    if not v or not fits(v, like):
+    if not (none and v == []) and not (v and fits(v, like)):
         raise ValueError("%s must be JSON like %s, not %s" % (option, _j(like), text))
     return v
 
@@ -205,7 +206,7 @@ def cmd_look(a):
             io.label(d, (im.size[0] - fs * 3 - 2, Y + 2), str(y), size=fs)
     if a.points:
         d = ImageDraw.Draw(im)
-        pts = _given("--points", a.points, [[120, 80]])
+        pts = _given("--points", a.points, [[120, 80]], none=True)
         for i, p in enumerate(pts):
             X, Y = (p[0] - x0) * k, (p[1] - y0) * k
             d.ellipse([X - 5, Y - 5, X + 5, Y + 5], outline=(255, 0, 255), width=2)
@@ -213,7 +214,7 @@ def cmd_look(a):
             io.label(d, (X + 7, Y - 7), str(i), size=12, bg=(255, 0, 255))
     if a.poly:
         d = ImageDraw.Draw(im)
-        for poly in _given("--poly", a.poly, [[[10, 10], [90, 10], [50, 80]]]):
+        for poly in _given("--poly", a.poly, [[[10, 10], [90, 80]]], none=True):      # two points: a line
             q = [((p[0] - x0) * k, (p[1] - y0) * k) for p in poly]
             d.line(q + q[:1], fill=(255, 0, 255), width=2)
     out = a.out or (os.path.splitext(a.image)[0] + "-look.jpg")
@@ -403,12 +404,12 @@ def main():
     p = sub.add_parser("look", help="view with a labelled pixel grid")
     p.add_argument("image")
     p.add_argument("--box", type=float, nargs=4, metavar=("X0", "Y0", "X1", "Y1"), help="zoom into this region")
-    p.add_argument("--grid", type=_at_least(1), help="grid spacing in picture px (auto if omitted)")
-    p.add_argument("--scale", type=_at_least(0, float, above=True), help="zoom factor (auto if omitted)")
+    p.add_argument("--grid", type=_at_least(0), help="grid spacing in picture px (auto if omitted or 0)")
+    p.add_argument("--scale", type=_at_least(0, float), help="zoom factor (auto if omitted or 0)")
     p.add_argument("--max", type=_at_least(1), default=1500, help="longer side of the output")
     p.add_argument("--plain", action="store_true", help="no grid")
     p.add_argument("--points", help="JSON [[x,y],...] to mark, to verify coordinates")
-    p.add_argument("--poly", help="JSON [[[x,y],...],...] outlines to draw, to verify a selection")
+    p.add_argument("--poly", help="JSON [[[x,y],...],...] outlines (or lines of two points) to draw, to verify a selection")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_look)
 
@@ -443,7 +444,7 @@ def main():
     p.add_argument("--no-labels", action="store_true")
     p.add_argument("--motion", action="store_true", help="append a map of where and how much things moved")
     p.add_argument("--box", type=float, nargs=4, help="crop every frame to this region first")
-    p.add_argument("--zoom", type=_at_least(0, float, above=True), default=1.0, help="enlarge each (cropped) frame by this factor, for small regions")
+    p.add_argument("--zoom", type=_at_least(0, float), default=1.0, help="enlarge each (cropped) frame by this factor, for small regions")
     p.add_argument("--order", action="store_true",
                    help="show, for each step between frames, where the picture changed (to read the order things are reached in)")
     p.add_argument("--rhythm", action="store_true",
@@ -479,7 +480,7 @@ def main():
     p.add_argument("--grounds", default="#3fa0a0,#f0ede8,#2b2b2f", help="comma-separated hex colours")
     p.add_argument("--pieces", action="store_true", help="each connected piece alone on each ground (for released marks)")
     p.add_argument("--box", type=float, nargs=4, metavar=("X0", "Y0", "X1", "Y1"))
-    p.add_argument("--zoom", type=_at_least(0, float, above=True))
+    p.add_argument("--zoom", type=_at_least(0, float))
     p.add_argument("--out")
     p.set_defaults(fn=cmd_inspect)
 

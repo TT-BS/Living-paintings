@@ -943,6 +943,21 @@ class CommandLine(unittest.TestCase):
             self.assertIn(word, o["error"])
             self.assertFalse(os.path.exists(out))
 
+    def test_look_takes_a_line_and_nothing_to_mark(self):
+        tool, out = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")], os.path.join(self.d, "o.png")
+
+        def look(*args):
+            code, said, _ = self.run_(tool + ["look", self.pic, "--out", out, *args])
+            self.assertEqual((code, said.get("grid_every")), (0, 5), args)
+            with Image.open(out) as im:
+                return np.asarray(im).astype(int)
+        plain = look()
+        for args in (["--points", "[]"], ["--poly", "[]"], ["--grid", "0"], ["--scale", "0"]):
+            self.assertTrue((look(*args) == plain).all(), args)
+        self.assertEqual((look("--poly", "[[[4,4],[28,20]]]")[48, 64] - [255, 0, 255]).tolist(), [0, 0, 0])
+        self.assertEqual(self.run_(tool + ["sheet", self.pic, "--out", out, "--zoom", "0"])[0], 0)
+        self.assertEqual(self.run_(tool + ["palette", self.pic, "--poly", "[[4,4],[28,20]]"])[0], 2)
+
     def test_a_redirected_error_is_still_seen_once(self):
         cmd = [sys.executable, os.path.join(ROOT, "scripts", "picture.py"), "look", self.pic, "--grod", "5"]
         code, said, err = self.run_(cmd)
