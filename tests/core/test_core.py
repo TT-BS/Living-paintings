@@ -318,6 +318,122 @@ class Photo(unittest.TestCase):
             self.assertLess(np.abs(found[0]["quad"] - quad).max(), 2.0)
 
 
+class PhotoBoundary(unittest.TestCase):
+    """The work's outline in small drawn scenes (flat colours, a little blur), on any system: Apple Vision's answer is
+    self.vision, nothing unless a test sets it."""
+    SHEET = [[150, 110], [650, 130], [640, 500], [140, 480]]
+    PAINTED = [[190, 148], [612, 165], [604, 464], [181, 447]]       # the painted area on SHEET
+    PAINT = (0.25, 0.45, 0.65)
+
+    def setUp(self):
+        self.vision = []
+        patch = mock.patch.object(photo, "_vision_quads", lambda path, size: (self.vision, None))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def scene(self, back, *shapes, texture=0.0):
+        """8-bit picture of (quad, colour) shapes, one over the other, on a plain or rough wall."""
+        pic = np.full((600, 800, 3), back, np.float32)
+        rough = np.random.default_rng(3).standard_normal((600, 800, 1))
+        pic += texture * ndi.gaussian_filter(rough, (1, 1, 0)).astype(np.float32)
+        for quad, colour in shapes:
+            pic[io.poly_mask((600, 800), np.array(quad, float))] = colour
+        return np.clip(ndi.gaussian_filter(pic, (0.8, 0.8, 0)) * 255 + 0.5, 0, 255).astype(np.uint8)
+
+    def find(self, rgb):
+        small, sc = photo._small(rgb)
+        return photo._boundary(None, rgb, small, sc, photo._edge_maps(small), None)[0]
+
+    def assertQuad(self, found, quad, tol=2.0):
+        self.assertLess(np.abs(np.asarray(found) - np.array(quad, float)).max(), tol)
+
+    def test_a_faint_sheet_on_rough_plaster(self):
+        best = self.find(self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1))[0]
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], self.SHEET)
+
+    def test_a_steep_view(self):
+        steep = [[300, 150], [540, 90], [520, 560], [305, 380]]     # top and bottom 45 degrees apart
+        best = self.find(self.scene(0.75, (steep, (0.2, 0.25, 0.4))))[0]
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], steep)
+
+    def test_sides_bowed_by_the_lens(self):
+        k, c, R = -0.12, (400.0, 300.0), 500.0
+        t = np.linspace(0, 1, 50)[:, None]
+        q = np.array([[60, 40], [740, 50], [730, 560], [70, 550]], float)
+        ring = np.concatenate([q[i] + t * (q[(i + 1) % 4] - q[i]) for i in range(4)])
+        small = self.scene(0.35, (np.c_[photo._distort(ring[:, 0], ring[:, 1], k, c, R)], 0.6)) / np.float32(255)
+        maps = photo._edge_maps(small)
+        bowed = photo._edge_quads(small, *maps, k=k)
+        self.assertQuad(bowed[0]["quad"], np.c_[photo._distort(q[:, 0], q[:, 1], k, c, R)])
+        self.assertGreater(bowed[0]["support"], 0.95)
+
+    def test_corners_drawn_from_two_things_are_not_real(self):
+        rgb = self.scene(0.45, (self.SHEET, 0.9), (self.PAINTED, self.PAINT))
+        self.assertEqual(photo._refine(rgb, self.SHEET, 5.0)["corners"], [True] * 4)
+        self.assertEqual(photo._refine(rgb, self.PAINTED, 5.0)["corners"], [True] * 4)
+        # the sheet's top and sides with the painted area's lower edge drawn out to them
+        mixed = [self.SHEET[0], self.SHEET[1], [641, 465.5], [141, 445.5]]
+        self.assertEqual(photo._refine(rgb, mixed, 5.0)["corners"], [True, True, False, False])
+
+    def test_a_work_cut_off_by_the_photo(self):
+        whole = [[150, 90], [660, 70], [690, 700], [140, 680]]              # the picture ends at 600
+        inside = [[195, 130], [618, 113], [640, 547], [188, 562]]
+        # on a sheet the painted area is not the work, and the sheet is not all there
+        found = self.find(self.scene(0.6, (whole, 0.9), (inside, self.PAINT)))
+        self.assertEqual(found[0]["cut_off"], ["bottom"])
+        self.assertLess(found[0]["conf"], photo.MIN_CONF)
+        self.assertQuad(found[1]["quad"], inside)
+        # in a frame the picture is, whatever is missing of the frame
+        best = self.find(self.scene(0.6, (whole, (0.25, 0.15, 0.08)), (inside, self.PAINT)))[0]
+        self.assertEqual(best["frame_cut"], ["bottom"])
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], inside)
+
+    LEFT = [[90, 180], [380, 170], [385, 420], [95, 430]]
+    RIGHT = [[430, 168], [720, 158], [725, 408], [435, 418]]         # its top and bottom in line with LEFT's
+
+    def test_two_works_side_by_side(self):
+        rgb = self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (self.RIGHT, (0.2, 0.3, 0.5)))
+        found = self.find(rgb)
+        self.assertEqual(found[0]["several"], 2)
+        left, right = sorted((c["quad"] for c in found[:2]), key=lambda q: q[0, 0])
+        self.assertQuad(left, self.LEFT)
+        self.assertQuad(right, self.RIGHT)
+        with tempfile.TemporaryDirectory() as tmp:          # nothing is cropped or recoloured, and it says why
+            path = os.path.join(tmp, "two.png")
+            Image.fromarray(rgb).save(path)
+            code, rep = photo.rectify(path, os.path.join(tmp, "out.png"))
+            self.assertEqual((code, rep["changed"], rep["quad"]["corners"]), (4, False, None))
+            self.assertEqual(os.listdir(tmp), ["two.png"])
+        self.assertIn("side by side", " ".join(rep["warnings"]))
+        self.assertGreaterEqual(len(rep["alternatives"]), 3)        # the two, then both as one
+
+    def test_the_clearly_larger_of_two_works(self):
+        small = [[430, 168], [560, 163.5], [565, 413.5], [435, 418]]
+        found = self.find(self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (small, (0.2, 0.3, 0.5))))
+        self.assertEqual(found[0]["beside"], 2)
+        self.assertQuad(found[0]["quad"], self.LEFT)
+
+    def test_thumbs_on_a_sheet_do_not_split_it(self):
+        skin = (0.8, 0.6, 0.5)
+        best = self.find(self.scene(0.35, (self.SHEET, 0.85), ([[100, 270], [190, 275], [188, 330], [98, 325]], skin),
+                                    ([[610, 290], [700, 295], [698, 350], [608, 345]], skin)))[0]
+        self.assertNotIn("several", best)
+        self.assertNotIn("beside", best)
+        self.assertQuad(best["quad"], self.SHEET)
+
+    def test_a_vision_quad_near_the_truth_is_taken(self):
+        rgb = self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1)
+        for off in (0.0, 4.0):
+            quad = np.array(self.SHEET, float) + [[off, -off], [-off, off], [off, off], [-off, -off]]
+            self.vision = [{"quad": quad, "confidence": 0.9, "kind": "document"}]
+            best = self.find(rgb)[0]
+            self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+            self.assertQuad(best["quad"], self.SHEET)
+
+
 class SceneCheck(unittest.TestCase):
     def _check(self, scene, hooks=""):
         return scenecheck.check(scene, bundle.runtime_js(), hooks)
