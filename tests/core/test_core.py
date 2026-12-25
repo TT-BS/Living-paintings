@@ -449,6 +449,17 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(f.read(), "old")
         self.assertFalse([n for n in os.listdir(self.d) if n.endswith("-keep.png")])
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_capture_refuses_what_it_would_have_ignored(self):
+        page = os.path.join(self.d, "index.html")
+        open(page, "w").close()
+        out = os.path.join(self.d, "frames")
+        for args, word in ((["--tmies", "0"], "--times"), (["--width", "abc"], "--width"), (["--times"], "needs a value"),
+                           (["--pointer", "orbti:1-3"], "--pointer"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
+            code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", out] + args)
+            self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
+            self.assertIn(word, o["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

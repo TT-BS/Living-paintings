@@ -91,10 +91,10 @@ python3 -c 'import sys; sys.path.insert(0, "scripts"); from lp.imgops import swi
   On macOS, AVFoundation when ffmpeg is missing, does not run (`ffmpeg -version` exits non-zero or
   crashes, as when a partial `brew upgrade` leaves a library missing) or fails on the frames; the
   JSON then says why under `"ffmpeg_error"`. The JSON says `"encoder"` and `"codec"`; avfoundation
-  adds `"rate_control"`, and `"note"` when it changed the codec. A failure gives `"video_error"` and
-  keeps the frames in `<out>/<name>_frames/`; when an explicit `--encoder ffmpeg` fails on macOS, it
+  adds `"rate_control"`, and `"note"` when it changed the codec. A failure gives `"video_error"`,
+  exit code 1, and keeps the frames in `<out>/<name>_frames/`; when an explicit `--encoder ffmpeg` fails on macOS, it
   adds that `--encoder avfoundation` needs no ffmpeg. Leftover frames from an earlier, longer run
-  are cleared first.
+  are cleared first; an earlier video of the same name is replaced only when the new one is complete.
 - `--encoder avfoundation`: `scripts/macos/lpencode.swift` (AVAssetWriter, hardware encoder).
   - H.264 High, or HEVC Main tagged `hvc1` with `--hevc`; 8-bit 4:2:0, limited range. An odd
     width or height loses its last column or row; nothing is rescaled. Each frame lasts 1/fps, so
