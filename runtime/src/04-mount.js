@@ -13,6 +13,7 @@ LP.loadImage = function (src, signal) {
   });
 };
 LP.instances = [];
+LP.IMAGE_AWAY = '-99999px -99999px';
 /* Opt-in authored quiet windows. A declaration is not an inferred pose detector. */
 LP.restContract = function (scene) {
   if (scene.rest == null) return [];
@@ -48,12 +49,14 @@ LP.mount = function (target, scene, opts) {
     if (canvas === el) box.insertBefore(fallback, canvas); else box.appendChild(fallback);
   }
   if (!fallback) throw new Error('living-picture: provide the original fallback img, or options.original');
-  var fallbackVisibility = fallback.style.visibility || '';
+  var given = { position: fallback.style.objectPosition, transition: fallback.style.transition }, ownsPosition = false, ownsRatio = '';
+  fallback.style.transition = 'none';        // a page's "transition: all" would slide the image back in after a pause
   if (canvas !== el) {
-    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
-    if (!el.style.aspectRatio && !(el.clientHeight > 4)) el.style.aspectRatio = W + ' / ' + H;
+    if (/^(static)?$/.test(getComputedStyle(el).position)) { el.style.position = 'relative'; ownsPosition = true; }      // '' while not in the page yet
+    if (!el.style.aspectRatio && !(el.clientHeight > 4)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
     canvas.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0';
-    canvas.setAttribute('aria-hidden', 'true'); el.appendChild(canvas);
+    // next to the image, not at the end: a link around the image keeps its clicks, and what the page lays over the image stays over it
+    canvas.setAttribute('aria-hidden', 'true'); fallback.parentNode.insertBefore(canvas, fallback.nextSibling);
   }
   var mq = opts.motion !== 'force' && typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   var world = {
@@ -69,8 +72,51 @@ LP.mount = function (target, scene, opts) {
   var sleep = null, restTimer = 0, restTicket = 0, restBlockedUntil = -1;
   function listen(target, name, fn, options) { target.addEventListener(name, fn, options); removers.push(function () { target.removeEventListener(name, fn, options); }); }
   function stop() { inst.playing = false; if (raf) cancelAnimationFrame(raf); raf = 0; }
-  function still() { canvas.style.transition = 'none'; canvas.style.opacity = '0'; fallback.style.visibility = fallbackVisibility; }
-  function showMotion() { canvas.style.opacity = '1'; fallback.style.visibility = 'hidden'; }
+  var away = false;
+  function still() { canvas.style.transition = 'none'; canvas.style.opacity = '0'; fallback.style.objectPosition = given.position; away = false; }
+  // The image must not show through a transparent picture, but it stays in the page: its description for screen readers,
+  // its border and its shadow. So its paint is moved out of its own box instead of hiding the element.
+  function showMotion() { canvas.style.opacity = '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
+  // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and filter follow.
+  var look = getComputedStyle(fallback), fit = 'fill', laid = '';
+  function place() {
+    if (canvas === el) return;
+    var p = canvas.offsetParent, w = fallback.offsetWidth, h = fallback.offsetHeight, x = fallback.offsetLeft, y = fallback.offsetTop;
+    if (!p || !w || !h) return;
+    var key = [x, y, w, h, p.clientWidth, p.clientHeight, look.objectFit, look.filter, look.borderTopLeftRadius].join();
+    if (key === laid) return;
+    laid = key;
+    var c = canvas.style, px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
+    var fx = r.left - q.left - p.clientLeft, fy = r.top - q.top - p.clientTop;
+    // fractions of a pixel, unless a transform makes the rectangle mean something else
+    if (Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 && Math.abs(fx - x) < 1 && Math.abs(fy - y) < 1) { w = r.width; h = r.height; x = fx; y = fy; }
+    var l = px('borderLeftWidth') + px('paddingLeft'), t = px('borderTopWidth') + px('paddingTop');
+    x += l; y += t; w -= l + px('borderRightWidth') + px('paddingRight'); h -= t + px('borderBottomWidth') + px('paddingBottom');
+    var whole = Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - p.clientWidth) < 1 && Math.abs(h - p.clientHeight) < 1;
+    c.left = whole ? '0' : x + 'px'; c.top = whole ? '0' : y + 'px'; c.width = whole ? '100%' : w + 'px'; c.height = whole ? '100%' : h + 'px';
+    if (btn && p === el) { btn.style.right = whole ? '8px' : p.clientWidth - x - w + 8 + 'px'; btn.style.bottom = whole ? '8px' : p.clientHeight - y - h + 8 + 'px'; }
+    ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].forEach(function (k) {
+      k = 'border' + k + 'Radius'; c[k] = !l && !t ? look[k] : Math.max(0, px(k) - Math.max(l, t)) + 'px';
+    });
+    c.filter = look.filter === 'none' ? '' : look.filter;
+    fit = look.objectFit || 'fill';
+    if (fit === 'scale-down') fit = fallback.naturalWidth > w || fallback.naturalHeight > h ? 'contain' : 'none';
+    c.objectFit = fit;
+    if (!away) c.objectPosition = look.objectPosition;
+  }
+  // CSS pixels the whole picture takes when its box is w x h: more than the box when the page crops it (object-fit: cover)
+  function shownSize(w, h) {
+    if (fit === 'none') return [fallback.naturalWidth || W, fallback.naturalHeight || H];
+    if (fit !== 'cover' && fit !== 'contain') return [w, h];
+    var k = fit === 'cover' ? Math.max(w / W, h / H) : Math.min(w / W, h / H); return [W * k, H * k];
+  }
+  // where the whole picture lies in the window, for the pointer
+  function pictureRect() {
+    var r = canvas.getBoundingClientRect(); if (fit === 'fill') return r;
+    var s = shownSize(r.width, r.height), at = (canvas.style.objectPosition || '50% 50%').split(' ');
+    function off(v, room) { return /%$/.test(v) ? parseFloat(v) / 100 * room : parseFloat(v) || 0; }
+    return { left: r.left + off(at[0], r.width - s[0]), top: r.top + off(at[1] || '50%', r.height - s[1]), width: s[0], height: s[1] };
+  }
   function restAt(t) {
     for (var i = 0; i < restWindows.length; i++) if (t + 1e-9 >= restWindows[i].start && t < restWindows[i].end - 1e-9) return restWindows[i];
     return null;
@@ -198,10 +244,12 @@ LP.mount = function (target, scene, opts) {
     var cw, chh;
     if (inst.fixedSize) { cw = inst.fixedSize[0]; chh = inst.fixedSize[1]; }      // capture: no layout read needed
     else {
-      var dpr = Math.min(opts.maxDpr || 2, window.devicePixelRatio || 1);
-      cw = Math.max(2, Math.round((canvas.clientWidth || W) * dpr)); chh = Math.max(2, Math.round((canvas.clientHeight || H) * dpr));
+      place();
+      // "object-fit: none" shows one canvas pixel per CSS pixel, so it gets no extra resolution
+      var dpr = fit === 'none' ? 1 : Math.min(opts.maxDpr || 2, window.devicePixelRatio || 1), shown = shownSize(canvas.clientWidth || W, canvas.clientHeight || H);
+      cw = Math.max(2, Math.round(shown[0] * dpr)); chh = Math.max(2, Math.round(shown[1] * dpr));
       var cap = opts.maxPixels || 3.2e6;
-      if (cw * chh > cap) { var sc = Math.sqrt(cap / (cw * chh)); cw = Math.round(cw * sc); chh = Math.round(chh * sc); }
+      if (cw * chh > cap) { var sc = Math.sqrt(cap / (cw * chh)); cw = Math.max(2, Math.round(cw * sc)); chh = Math.max(2, Math.round(chh * sc)); }
     }
     if (canvas.width !== cw || canvas.height !== chh) { canvas.width = cw; canvas.height = chh; }
     gl.viewport(0, 0, cw, chh);
@@ -457,12 +505,16 @@ LP.mount = function (target, scene, opts) {
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
     // an original this mount added itself goes too, so the next mount here does not show it as its own fallback
     if (ownsFallback && fallback.parentNode) fallback.parentNode.removeChild(fallback);
+    else { void fallback.offsetWidth; fallback.style.transition = given.transition; }      // settled first, so nothing slides
+    // and the container's own styles: a picture of another shape may be mounted here next
+    if (ownsPosition) el.style.position = '';
+    if (ownsRatio && el.style.aspectRatio === ownsRatio) el.style.aspectRatio = '';
   };
 
   var lastPuff = 0, lastMoveT = 0, lastX = 0, lastY = 0;
   function onMove(e) {
     if (inst.disposed || inst.scripted || inst.reduced || userPaused || !G) return;
-    var r = canvas.getBoundingClientRect(); if (!r.width) return;
+    var r = pictureRect(); if (!r.width) return;
     var nx = ((e.clientX - r.left) / r.width) * 2 - 1, ny = ((e.clientY - r.top) / r.height) * 2 - 1, P = world.pointer;
     if (Math.abs(nx) >= 1.25 || Math.abs(ny) >= 1.25) { P.want = 0; return; }
     if (!interruptRest()) return;
@@ -486,7 +538,7 @@ LP.mount = function (target, scene, opts) {
   }
   function onDown(e) {
     if (inst.disposed || inst.scripted || inst.reduced || userPaused || !G) return;
-    var r = canvas.getBoundingClientRect(); if (r.width && r.height) poke((e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H);
+    var r = pictureRect(); if (r.width && r.height) poke((e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H);
   }
   inst.probe = function (id, x, y) {
     var L = world.byId[id]; if (!L) return null;
