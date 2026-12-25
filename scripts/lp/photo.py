@@ -20,6 +20,10 @@ finds the painting in the photo and undoes only what the photo did to it:
                it clearly exceeds the noise, and never when a hard shadow leaves part of the evidence off it.
   colour       von Kries gains in linear light from the same evidence, only along the warm-cool (Planckian) axis and
                only when the evidence is near-neutral; capped. Never grey-world on the painting itself.
+  witnesses    a margin or mat is believed only as far as plain wall round the work agrees: a gradient the wall does
+               not share is the work's own tones, a cast it does not share the mat's own tint, and a mat is made
+               paper white only beside a light wall. A cast whose removal would push the painting past white
+               is refused: no paint reflects more than all the light.
 
 It never sharpens, never boosts saturation or contrast, never guesses a light or colour without neutral evidence and
 never paints over glare. A flat scan or screenshot of the artwork alone passes through untouched (exit 4). Every
@@ -48,6 +52,8 @@ FILM_DIAG = 43.2666    # mm: the 36 x 24 mm frame that 35 mm-equivalent focal le
 PHONE_F35 = 26.0       # typical main phone camera, used only to estimate the tilt when the file has no focal length
 MIN_CONF = 0.5         # below this the boundary is not trusted: exit 4, the picture stays as it is
 PAPER_WHITE = 0.80     # linear level a white paper or mat reference is mapped to (sRGB 231), never clipped
+PAPER_TINT = 0.5       # paper and mats are white to cream or beige: at most this far (in ln R/G, ln B/G) from the light
+LIGHT_WALL = 0.5       # a wall at least this light (times the mat or margin beside it) may be white itself
 FIELD_MIN = 0.06       # light variation below this (relative range over the work) is left alone
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
@@ -928,7 +934,9 @@ def _segments(rows, tau):
 
 def _same_material(ci, cj, tol=0.1):
     """Whether two linear colours can be one material under different amounts of the same light: equal
-    chromaticity over the channels neither has clipped (a lamp clips red first near white), lightness within 2.5x."""
+    chromaticity over the channels neither has clipped (a lamp clips red first near white), lightness within 2.5x.
+    Near black the chromaticity is only known to a few 8-bit levels and the wall's flare, so it counts for less
+    there: a thin black frame under a warm lamp is one frame, though its sides differ by 0.1 and more."""
     yr = float(ci @ LUM) / float(cj @ LUM)
     if not 0.4 <= yr <= 2.5:
         return False
@@ -937,13 +945,29 @@ def _same_material(ci, cj, tol=0.1):
         return bool(min(ci @ LUM, cj @ LUM) >= 0.4)            # both clipped white
     k = np.where(ok)[0]
     li, lj = np.log(ci[k]), np.log(cj[k])
-    return bool(np.abs((li - li[0]) - (lj - lj[0])).max() <= tol)
+    return bool(np.abs((li - li[0]) - (lj - lj[0])).max() <= tol + 0.001 / min(ci[k].min(), cj[k].min()))
 
 
-def _bands(small, quad, aspect, whole=False):
+def _papery(lab, lin, wall=None):
+    """Whether a band's colour (median Lab, and linear) can be paper or a mat: light and near-neutral. A warm lamp
+    turns white paper as yellow as light wood, so without more the limit is wide (C* 40). wall: the linear colour
+    of plain wall or table round the work, under the same light; when that is light enough to be white itself (a
+    navy wall under a warm lamp also looks greyer than white paper does), the more neutral of the two, and the
+    band is far more colourful (light wood, kraft board), the band is not paper under any lamp."""
+    if not (lab[0] >= 62 and math.hypot(lab[1], lab[2]) <= 40):
+        return False
+    if wall is None or float(np.asarray(wall, float) @ LUM) < LIGHT_WALL * float(np.asarray(lin, float) @ LUM):
+        return True
+    cb, cw = (np.log(np.maximum(c, 1e-4)) for c in (np.asarray(lin, float), np.asarray(wall, float)))
+    cb, cw = np.array([cb[0] - cb[1], cb[2] - cb[1]]), np.array([cw[0] - cw[1], cw[2] - cw[1]])
+    return not (np.linalg.norm(cw) < np.linalg.norm(cb) and np.linalg.norm(cb - cw) > PAPER_TINT)
+
+
+def _bands(small, quad, aspect, whole=False, wall=None):
     """Look inward from each side of the outer boundary for bands of material that go all round: a frame, a mat, a
     paper margin. Per side: the band depth (fraction of that dimension), whether it ends at a straight edge (and
-    that edge), its colour, and the rows of light, near-neutral material (evidence for light and colour).
+    that edge), its colour, and the rows of light, near-neutral material (evidence for light and colour). wall:
+    the colour of plain wall round the work, if any (see _papery).
 
     A painting can have a flat area along one edge (a sky) that is as uniform as a mat; it is told apart because
     it does not go all round. Each side's strip is cut at straight steps parallel to the side; the segments'
@@ -999,19 +1023,27 @@ def _bands(small, quad, aspect, whole=False):
     for k, (s, i, c) in enumerate(items):
         light_of.setdefault(root(k), []).append(float(c @ LUM))
     lightest = max(shared, key=lambda g: np.median(light_of[g])) if shared else None
+    if lightest is not None and wall is not None:
+        # light wood or kraft board all round, against a wall that shows the light is not that yellow: no reference
+        mine = [(per[s][0][i][2], c) for k, (s, i, c) in enumerate(items) if root(k) == lightest]
+        if not _papery(np.median([m[0] for m in mine], axis=0), np.median([m[1] for m in mine], axis=0), wall):
+            lightest = None
     sides = []
     for s, (segs, u, rows, k0, k1, depth) in enumerate(per):
-        band = []
+        band, idx = [], []
         for i, g in enumerate(segs):
             if not g[3] or group.get((s, i)) not in shared:
+                if i == 0 and g[3] and g[1] <= max(4, int(0.03 * depth)) and len(segs) > 1:
+                    continue       # a sliver of something else first: the frame's cast shadow, taken into this side
                 break
             band.append(g)
+            idx.append(i)
         info = {"depth": 0.0, "rows": 0, "straight": False, "colour": None, "cells": [], "cols": (k0, k1),
                 "edge": None}
         if whole and band and band[-1][1] >= rows.shape[0] - 3:
             band = []              # plain all the way in from the picture's border: a wall round a small work
         if band:
-            paper = [g[2][0] >= 62 and math.hypot(g[2][1], g[2][2]) <= 40 for g in band]   # light, near-neutral
+            paper = [_papery(g[2], g[6], wall) for g in band]       # light, near-neutral
             i = 0
             while i < len(band) and not paper[i]:
                 i += 1                                          # the frame's mouldings
@@ -1038,10 +1070,11 @@ def _bands(small, quad, aspect, whole=False):
             # (a thumb, a pencil mark or a fading wash is not), and not clipped (counted: the light is strongest
             # there). A sheet's plain paper is used to a fifth of the way in, never deeper: a pale wash further in
             # would pass for shade.
-            lr = np.concatenate([np.arange(g[0], g[1]) for i, g in enumerate(band)
+            lr = np.concatenate([np.arange(g[0], g[1]) for i, g in zip(idx, band)
                                  if group.get((s, i)) == lightest] or [np.zeros(0, int)]).astype(int)
             lr = lr[lr < max(4, int(0.2 * depth))] if not frame_part else lr
             info["cells"], info["clipped_rows"] = _band_cells(turn[s](lab), turn[s](lin), lr, tau)
+            info["mat"] = bool(frame_part)
         sides.append(info)
     return {"sides": sides, "size": (pw, ph), "H": Hm, "to_xy": to_xy, "tau": tau, "u_int": u_int}
 
@@ -1705,21 +1738,42 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     return cands, note
 
 
-def _evidence(bands, small_lin, mag, outer_small, sc, whole):
+def _evidence(bands, small_lin, sur, sc):
     """Neutral evidence as cells (input px, median linear colour, side faced): paper margin or mat inside the work
-    first, else plain wall or table round it."""
+    first, else plain wall or table round it (sur, from _surround_cells). Returns (cells, kind, witness): with a
+    margin or mat, the wall or table is kept as a second, independent witness of the same light."""
+    if sur is not None:
+        sur = dict(sur, xy=sur["xy"] / sc)
     cells = _cells_from(small_lin, _band_evidence(bands))
     if cells is not None and len(set(cells["side"].tolist())) >= 3:
         cells["xy"] = cells["xy"] / sc
         cells["clipped_sides"] = {s for s, info in enumerate(bands["sides"]) if info.get("clipped_rows", 0) >= 2}
-        return cells, "margin"
-    if whole:
-        return None, "none"
-    sur = _surround_cells(small_lin, mag, outer_small)
-    if sur is not None and sur["share"] >= 0.6:
-        sur["xy"] = sur["xy"] / sc
-        return sur, "surround"
-    return None, "none"
+        cells["mat"] = any(info.get("mat") and info["cells"] for info in bands["sides"])
+        return cells, "margin", sur
+    if sur is not None:
+        return sur, "surround", None
+    return None, "none", None
+
+
+def _witness(wit):
+    """The plain wall or table round the work as a second witness, when the evidence is a margin or mat: it stands
+    under the same light, so a gradient, a cast or a whiteness that it does not share is the reference's own (a
+    pale painting's edge taken for a margin, a cream or grey mat, a light wood frame). Returns (predict(uv) -> log
+    light, sides it was seen on, colour with the light divided out), or None when it is not one evenly lit surface.
+    The light is only known where the wall shows: ask predict about no other side."""
+    if wit is None or len(wit["uv"]) < 24:
+        return None
+    Y = wit["rgb"] @ LUM.astype(np.float64)
+    k = Y > 0.003
+    uv, Y, rgb, side = wit["uv"][k], Y[k], wit["rgb"][k], wit["side"][k]
+    if len(Y) < 24:
+        return None
+    pred, _, s_res, inl = _light_field(uv, np.log(Y), side)
+    seen = [s for s in range(4) if (side[inl] == s).sum() >= 4]
+    # (planks, tiles, things on the wall or a shadow across it: medians still hold, but not cell by cell)
+    if s_res > 0.05 or len(seen) < 3 or (np.abs(np.log(Y) - pred(uv)) > 0.1).mean() > 0.05:
+        return None
+    return pred, seen, np.median(rgb[inl] / np.exp(pred(uv[inl]))[:, None], axis=0)
 
 
 def _astray(uv, dev, side, reach):
@@ -1742,11 +1796,15 @@ def _astray(uv, dev, side, reach):
     return float(min(off[far].mean(), off[~far].mean())) if far.any() else float(off.mean())
 
 
-def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn):
+def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn, wit=None, paint=None):
     """Decide the light field, colour gains and exposure from the evidence (positions uv in work rectangle
-    coordinates; grid_uv covers the work). Returns (field, gains, exposure, light report, colour report); field is
-    (predict(uv) -> log light, its mean over the work) or None."""
+    coordinates; grid_uv covers the work). wit: the wall or table round a margin or mat, a second witness (see
+    _witness). paint(field): linear colours sampled over the painting (no glare), the light divided out. Returns
+    (field, gains, exposure, light report, colour report); field is (predict(uv) -> log light, its mean over the
+    work) or None."""
     LUM64 = LUM.astype(np.float64)
+    wit = _witness(wit) if kind == "margin" else None
+    what = "mat" if evid.get("mat") else "paper margin"
     Y = evid["rgb"] @ LUM64
     hot = evid["clip"] & (Y > 0.003)
     low = (evid["uv"][hot], np.log(Y[hot]))               # clipped paper: the light is at least this bright there
@@ -1790,6 +1848,14 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
                  "lamp's spot, things on the wall?), so light and colour were left as photographed. Reshoot in "
                  "even, indirect light" % ("margin or mat" if kind == "margin" else "wall or table", 100 * s_res))
         return None, None, None, lrep, crep
+    apart = rel = None
+    if wit is not None:                    # how the wall compares, beside the sides of the work where it shows
+        by = np.isin(side[inl], wit[1])
+        if by.sum() < 8:
+            wit = None
+        else:
+            wall = np.exp(wit[0](xy[inl][by]))
+            apart, rel = _spread(fe[inl][by] / wall), float(np.median(wall / Y[inl][by]))
     if light == "off":
         lrep["why"] = "--light off"
     elif cov < 3:
@@ -1817,6 +1883,17 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         warn("the light has a hard edge or a hot spot (a shadow across the work, a lamp close by) that a smooth "
              "correction cannot follow, so it was left as photographed. Reshoot in even, indirect light with "
              "nothing casting a shadow")
+    elif wit is not None and apart > max(2 * FIELD_MIN, 0.5 * _spread(fe[inl][by])):
+        # the wall right beside it does not show this light: then it is not light but the work's own tones (a pale
+        # painting whose edge passes for a margin), and dividing it out would flatten the painting
+        lrep["why"] = crep["why"] = (
+            "the wall or table round the work does not show the light the %s shows (%.0f%% apart): it may be the "
+            "work's own tones" % (what, 100 * apart))
+        warn("the %s varies by %.0f%% but the wall or table round the work does not vary with it, so this was "
+             "taken as the work's own tones, not as uneven light, and left. If the light on the work really is "
+             "uneven (something shading only the work), reshoot in even, indirect light" % (what, 100 * rng))
+        lrep["own_tones"] = True           # no margin after all: the caller measures against the wall alone
+        return None, None, None, lrep, crep
     else:
         field = (pred, float(fw.mean()))
         lrep.update(applied=True, variation_after=_r(_spread(Y[inl] / fe[inl])))
@@ -1838,10 +1915,32 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
     # Lamps can be very warm (2700 K under a 3500 K balance), shade only mildly cool, so a strongly cool reference
     # is more likely blue paint than blue light; walls are a little less trusted than paper for chroma.
     warm_cap, cool_cap, chroma_cap = (1.0, 0.5, 50) if kind == "margin" else (1.0, 0.5, 45)
+    # A cream mat under a neutral lamp and a white mat under a warm one look the same; the wall round the work
+    # tells them apart when it could itself be white (on the warm-cool axis, not too colourful): light casts both
+    # alike, so only the cast the two share is the light's, and what one has beyond the other is its own tint.
+    cast_all, along_w, tinted = along, None, False
+    if wit is not None:
+        lw = np.log(np.maximum(wit[2], 1e-6))
+        cw = np.array([lw[0] - lw[1], lw[2] - lw[1]])
+        aw, pw = float(cw @ WARM), float(cw @ np.array([-WARM[1], WARM[0]]))
+        if abs(pw) <= max(0.04, 0.35 * abs(aw)) and -cool_cap <= aw <= warm_cap and _chroma(unit(wit[2])) <= 45 \
+                and rel >= LIGHT_WALL:
+            along_w = aw
+            crep["warm_cool_wall"] = _r(aw)
+            if abs(along - aw) > max(0.06, 0.25 * abs(along)) and (along * aw <= 0 or abs(aw) < abs(along)):
+                along, tinted = 0.0 if along * aw <= 0 else aw, True
     if color == "off":
         crep["why"] = "--color off"
     elif strict and not (field is not None or camera_photo):
         crep["why"] = "evenly lit and no camera data: may be a scan, whose paper keeps its own tint"
+    elif abs(along) < 0.05 and tinted:
+        crep["why"] = ("the %s is %s than the wall or table round it under the same light (warm-cool %+.2f against "
+                       "%+.2f): its own tint, not a lamp or shade cast" % (
+                           what, "warmer" if cast_all > along_w else "cooler", cast_all, along_w))
+        warn("the %s is %s than the wall or table round the work, so it was taken as tinted (cream, beige, wood, "
+             "pale blue), not as white under a coloured lamp, and the colours were left as photographed. If it is "
+             "the wall that is tinted and the %s really white, the cast is still in the picture"
+             % (what, "warmer" if cast_all > along_w else "cooler", what))
     elif abs(along) < 0.05:
         crep["why"] = "already neutral"
     elif abs(perp) > max(0.04, 0.35 * abs(along)):
@@ -1854,7 +1953,30 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         corr = along * WARM                        # only along the axis: a tint of the material itself stays
         g = np.array([math.exp(-corr[0]), 1.0, math.exp(-corr[1])])
         gains = np.clip(g / float(g @ LUM64), 0.5, 2.5)
+        # No paint reflects more than all the light: if removing the cast pushes part of the painting past white
+        # (pixels that were not clipped in the photo), the lamp was not that coloured, so the reference has a tint of
+        # its own (a beige wall, a cream mat) and is no measure of the light at all.
+        v = paint(field) if paint is not None else None
+        past = float((((v * gains).max(1) > 1.0) & (v.max(1) < 0.95)).mean()) if v is not None and len(v) else 0.0
+        if past > 0.01:
+            it = what if kind == "margin" else "wall or table"
+            tone = "warm" if along > 0 else "cool"
+            gains, tinted = None, True
+            crep["why"] = ("removing the %s cast the %s shows would push %.0f%% of the painting past white: the %s is "
+                           "tinted, not the light" % (tone, it, 100 * past, it))
+            warn("removing the %s cast that the %s shows would push %.0f%% of the painting past white, which no paint "
+                 "under such a lamp could be, so the %s is taken as tinted itself (cream, beige, pale blue) and the "
+                 "colours were left as photographed" % (tone, it, 100 * past, it))
+    if gains is not None:
         crep.update(applied=True, gains=[_r(v) for v in gains], cast_after=_r(_chroma(unit(ref * gains)), 1))
+        if tinted:
+            warn("the %s is %s than the wall or table round the work (warm-cool %+.2f against %+.2f), so only the "
+                 "cast the two share was removed and the rest was taken as the %s's own tint"
+                 % (what, "warmer" if cast_all > along_w else "cooler", cast_all, along_w, what))
+        elif evid.get("mat") and along_w is None:
+            # (a sheet's own margin is taken as white paper, as nearly all is: the note says so, no warning)
+            warn("the colour was balanced on the mat alone, with no plain, light wall to confirm it; if the mat is "
+                 "cream or tinted rather than white, rerun with --color off")
         if gains.max() > 1.8:
             warn("the light was very %s: one colour channel was boosted x%.1f, so its noise may show. Daylight "
                  "from a window gives a cleaner photo" % ("warm" if along > 0 else "cool", gains.max()))
@@ -1867,6 +1989,36 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         if level >= 0.3 and top < 0.95:            # a light reference, not already clipped
             e = float(np.clip(PAPER_WHITE / level, 0.8, 1.6))
             expo = e if abs(e - 1) >= 0.03 else None
+        if expo is not None and expo > 1:
+            # Brightening the reference to paper white is right only if it is white. A grey mat and a white mat in
+            # a dark photo look the same, so a mat needs the wall to agree: white to light grey walls reflect 0.5 to
+            # 1.1 times what a white mat does, and beside a grey mat such a wall would have to be a dark grey one.
+            # Without that it is raised only as far as its own brightest channel stood in the photo: removing a cast
+            # should not dim the white the camera recorded, and no more is known. A wall clearly lighter than the
+            # reference says it is not white, and so does a tint of its own.
+            why = None
+            if wit is not None and rel > 1.15:
+                why = "the wall or table round the work is lighter than the %s (x%.2f), which is then not white" % (
+                    what, rel)
+            elif tinted:
+                why = "the %s has a tint of its own, so it is not white paper" % what
+            elif evid.get("mat") and along_w is None:
+                own = float(np.median(rgb[inl].max(1) / Y[inl])) if gains is not None else 1.0
+                if expo >= 1.25 * own:
+                    warn("the mat is darker than white paper would be (it would take x%.2f to make it white) and "
+                         "nothing else in the photo shows whether it is a grey mat or a white one in a dark photo, "
+                         "so the brightness was %s" % (expo, "left as photographed" if own < 1.03 else
+                                                       "raised only x%.2f, as far as the mat's own brightest "
+                                                       "colour channel stood" % own))
+                if own < min(expo, 1.03):
+                    why = "nothing shows whether the mat is white in a dark photo or grey"
+                elif own < expo:
+                    lrep["exposure_why"] = ("raised only as far as the mat's own brightest colour channel stood: "
+                                            "nothing shows whether the mat is white in a dark photo or grey")
+                expo = min(expo, own)
+            if why:
+                lrep["exposure_why"] = why
+                expo = None
     return field, gains, expo, lrep, crep
 
 
@@ -1928,7 +2080,10 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
 
     # ---- 2. frame, mat or paper margin
     asp0 = sum(_sides(outer)[0::2]) / max(1e-9, sum(_sides(outer)[1::2]))
-    bands = _bands(small, outer * sc, asp0, whole)
+    small_lin = _lin_f(small).astype(np.float32)
+    sur = None if whole else _surround_cells(small_lin, maps[0], outer * sc)
+    sur = sur if sur is not None and sur["share"] >= 0.6 else None
+    bands = _bands(small, outer * sc, asp0, whole, None if sur is None else np.median(sur["rgb"], axis=0))
     bs = bands["sides"]
     dims = (bands["size"][1], bands["size"][0])
     # A band of material that goes all round, ending at a straight edge on at least three sides (the fourth edge
@@ -1958,15 +2113,14 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             rep["frame"].update(found=True, removed=True)
 
     # ---- 3. evidence for light and colour
-    small_lin = _lin_f(small).astype(np.float32)
-    evid, kind = _evidence(bands, small_lin, maps[0], outer * sc, sc, whole)
+    evid, kind, wit = _evidence(bands, small_lin, sur, sc)
     unsure = None
     if whole and found is None and cam["camera_photo"]:
         # a likely work inside the photo, not found surely enough to crop: then the even border is the wall, not the
         # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
         unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
         if unsure:
-            evid, kind = None, "none"
+            evid, kind, wit = None, "none", None
 
     # ---- 4. lens
     k1 = 0.0
@@ -2063,25 +2217,44 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         ok = np.isfinite(uv).all(1)
         evid = dict(evid, uv=uv[ok], xy=evid["xy"][ok], rgb=evid["rgb"][ok], side=evid["side"][ok],
                     clip=evid["clip"][ok])
+        if wit is not None:
+            uvw = to_out(wit["xy"])
+            okw = np.isfinite(uvw).all(1)
+            wit = dict(wit, uv=uvw[okw], xy=wit["xy"][okw], rgb=wit["rgb"][okw], side=wit["side"][okw],
+                       clip=wit["clip"][okw])
         gu, gv = np.meshgrid(np.linspace(0.02, 0.98, 24) * Wo, np.linspace(0.02, 0.98, 24) * Ho)
         guv = np.c_[(gu.ravel() - Wo / 2.0) / half, (gv.ravel() - Ho / 2.0) / half]
-        field, gains, expo, lrep, crep = _light_colour(evid, kind, guv, light, color, whole, cam["camera_photo"],
-                                                       warn)
-        rep["light"], rep["color"] = lrep, crep
-        if expo is not None:          # never push the painting's own lightest paint into white
-            yy, xx = np.nonzero(io.poly_mask(small.shape, art_photo * sc))
-            step = max(1, len(yy) // 40000)
-            yy, xx = yy[::step], xx[::step]
+        yy, xx = np.nonzero(io.poly_mask(small.shape, art_photo * sc))
+        step = max(1, len(yy) // 40000)
+        yy, xx = yy[::step], xx[::step]
+
+        def paint(field):
+            """The painting's own colours (linear, sampled over the work), the light divided out."""
             v = small_lin[yy, xx]
-            if len(v):
-                mul = (gains if gains is not None else np.ones(3))
-                if field is not None:
-                    uvp = np.nan_to_num(to_out(np.c_[xx + 0.5, yy + 0.5] / sc))
-                    v = v / (np.exp(field[0](uvp)) / field[1])[:, None]
-                top_v = float(np.percentile((v * mul).max(1), 99.9))
-                if top_v * expo > 0.995:
-                    expo = max(1.0, 0.995 / max(top_v, 1e-6)) if expo > 1 else expo
-                    expo = None if abs(expo - 1) < 0.03 else expo
+            if len(v) and field is not None:
+                v = v / (np.exp(field[0](np.nan_to_num(to_out(np.c_[xx + 0.5, yy + 0.5] / sc)))) / field[1])[:, None]
+            return v
+
+        # glare is no paint, and its soft rim round a clipped core may well be whiter than the light on the paper
+        core = ndi.binary_opening(small_lin.max(2) >= 0.95)
+        rim = 0.03 * math.sqrt(_area(art_photo)) * sc
+        clean = ndi.distance_transform_edt(~core)[yy, xx] > rim if core.any() else slice(None)
+
+        def decide(evid, kind, wit=None):
+            return _light_colour(evid, kind, guv, light, color, whole, cam["camera_photo"], warn, wit,
+                                 lambda field: paint(field)[clean])
+        field, gains, expo, lrep, crep = decide(evid, kind, wit)
+        if lrep.get("own_tones"):     # what passed for a margin is the work itself: the wall is the evidence
+            evid, kind = wit, "surround"
+            field, gains, expo, lrep, crep = decide(evid, kind)
+        rep["light"], rep["color"] = lrep, crep
+        v = paint(field) if expo is not None else ()
+        if expo is not None and len(v):         # never push the painting's own lightest paint into white
+            mul = (gains if gains is not None else np.ones(3))
+            top_v = float(np.percentile((v * mul).max(1), 99.9))
+            if top_v * expo > 0.995:
+                expo = max(1.0, 0.995 / max(top_v, 1e-6)) if expo > 1 else expo
+                expo = None if abs(expo - 1) < 0.03 else expo
     else:
         why = "no neutral paper margin, mat or plain wall to measure against" if not whole else \
             "no paper margin to measure against"
@@ -2317,9 +2490,15 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     elif light != "off":
         notes.append("light left as photographed (%s)" % (rep["light"].get("why") or "no neutral evidence"))
     if gains is not None:
-        notes.append("colour cast removed against the %s" % kind)
+        notes.append("colour cast removed against the %s%s" % (
+            kind, ", taken as white paper (if it is cream, rerun with --color off)"
+            if kind == "margin" and not evid.get("mat") and "warm_cool_wall" not in rep["color"] else ""))
     elif color != "off":
         notes.append("colour left as photographed (%s)" % (rep["color"].get("why") or "no neutral evidence"))
-    if expo is not None:
+    if expo is not None and rep["light"].get("exposure_why"):
+        notes.append("exposure x%.2f (%s)" % (expo, rep["light"]["exposure_why"]))
+    elif expo is not None:
         notes.append("exposure x%.2f so the %s is paper white" % (expo, kind))
+    elif rep["light"].get("exposure_why"):
+        notes.append("brightness left as photographed (%s)" % rep["light"]["exposure_why"])
     return done(0, "; ".join(notes) + ". Check the review sheet before animating.")
