@@ -23,6 +23,8 @@ exit 2
 # real path, so it works through symlinks such as ~/.local/bin/living-picture. Standard library only.
 import argparse
 import datetime
+import difflib
+import fcntl
 import filecmp
 import glob
 import hashlib
@@ -31,10 +33,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -44,6 +48,7 @@ BRIDGE = os.path.join(SCRIPTS, "codex_bridge.py")
 NAME = "living-picture"
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, "Library", "Caches", NAME)
+VENV = os.path.join(HOME, ".living-picture-python")  # where `doctor` suggests installing the packages when pip may not
 DEPS = (("numpy", "numpy"), ("scipy", "scipy"), ("PIL", "Pillow"))
 # Apps started from the Dock, Shortcuts or Finder get a bare PATH without Homebrew,
 # yet capture still needs node and ffmpeg there.
@@ -57,11 +62,46 @@ WATERMARK_MAX_SIDE = 2560
 RECTIFY_MAX = 4096
 RECT, RECT_REVIEW = "rectified.png", "rectified-review.jpg"
 q = shlex.quote  # paths inside the commands that `new` suggests, so they paste intact
+# Every step of `new` may take this long: 48 MP takes 18 s in all on an M2 Max, so half an hour leaves room for a machine
+# a hundred times slower. It is there for a tool that hangs. LIVING_PICTURE_STEP_MINUTES changes it; 0 is no limit.
+STEP_MINUTES = 30
+
+sys.dont_write_bytecode = True  # keep the shared skill folder free of __pycache__
+sys.path.insert(0, SCRIPTS)
+from lp import errors  # noqa: E402  (standard library only)
+
+
+class Failure(Exception):
+    """A command that cannot go on: one line saying what is wrong and what to do, and the exit code."""
+
+    def __init__(self, msg, code=2):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+class Stopped(BaseException):
+    """A signal to stop (Ctrl-C, kill, a closed terminal), raised so that `new` takes back what it has made."""
+
+
+class Parser(errors.Parser):
+    def refuse(self, msg):
+        raise Failure(msg[len(NAME) + 1:] if msg.startswith(NAME + " ") else msg)
 
 
 def die(msg, code=2):
-    sys.stderr.write("living-picture: %s\n" % msg)
-    sys.exit(code)
+    raise Failure(msg, code)
+
+
+def stop_on_signals():
+    """Turn the signals that end a program into Stopped. One that is ignored already stays so (nohup, a background job)."""
+    caught = [s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) not in (signal.SIG_IGN, None)]
+
+    def stop(sig, frame):
+        for s in caught:  # taking things back is short: a second signal must not cut it off half-way
+            signal.signal(s, signal.SIG_IGN)
+        raise Stopped(sig)
+    for s in caught:
+        signal.signal(s, stop)
 
 
 def child_env():
@@ -88,13 +128,14 @@ def probe(cmd, timeout=30):
         return -1, "", str(e)
 
 
-def exec_(cmd):
+def exec_(cmd, var=None):
+    """Become cmd. var: the environment variable that may have named its program."""
     sys.stdout.flush()
     sys.stderr.flush()
     try:
         os.execvpe(cmd[0], cmd, ENV)
     except OSError as e:
-        die("cannot run %s: %s" % (cmd[0], e))
+        die("cannot run %s (%s)%s" % (cmd[0], e.strerror, ": fix %s or unset it" % var if var and os.environ.get(var) else ""))
 
 
 def inside(path, parent):
@@ -127,21 +168,34 @@ def _has_deps(py):
 
 
 def python_candidates():
-    c = [which("python3"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+    c = [os.path.join(VENV, "bin", "python3"), which("python3"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
          "/opt/miniconda3/bin/python3", os.path.join(HOME, "miniconda3/bin/python3"),
          "/opt/anaconda3/bin/python3", os.path.join(HOME, "anaconda3/bin/python3"),
          os.path.join(HOME, "miniforge3/bin/python3"), "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
          "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"]
-    out, seen = [], {os.path.realpath(sys.executable)}
+    def key(p):  # a virtual environment's python is a link to its base, with packages of its own
+        home = os.path.dirname(os.path.dirname(os.path.abspath(p)))
+        return os.path.abspath(p) if os.path.isfile(os.path.join(home, "pyvenv.cfg")) else os.path.realpath(p)
+    out, seen = [], {key(sys.executable)}
     for p in c:
         # on a Mac /usr/bin/python3 is a stub that can pop up the Command Line Tools installer: never probe it
         if not p or (p == "/usr/bin/python3" and sys.platform == "darwin") or os.path.isdir(p) or not os.access(p, os.X_OK):
             continue
-        r = os.path.realpath(p)
-        if r not in seen:
-            seen.add(r)
+        if key(p) not in seen:
+            seen.add(key(p))
             out.append(p)
     return out
+
+
+def install_fix(py):
+    """The command that gives py the packages. Homebrew's and Debian's Python refuse pip (PEP 668): then a virtual
+    environment at VENV, which this command looks into by itself."""
+    code, out, _ = probe([py, "-c", "import os,sys,sysconfig;print(sys.prefix==sys.base_prefix and "
+                                    "os.path.exists(os.path.join(sysconfig.get_path('stdlib'),'EXTERNALLY-MANAGED')))"])
+    if code == 0 and out == "True":
+        v = tilde(VENV)
+        return "%s -m venv %s && %s/bin/python3 -m pip install numpy scipy pillow" % (q(py), v, v)
+    return "%s -m pip install numpy scipy pillow" % q(py)
 
 
 _PY = []
@@ -177,8 +231,6 @@ def bridge():
     bridge agree."""
     if not _BRIDGE:
         try:
-            sys.path.insert(0, SCRIPTS)
-            sys.dont_write_bytecode = True  # keep the shared skill folder free of __pycache__
             import codex_bridge
             _BRIDGE.append(codex_bridge)
         except Exception:
@@ -237,7 +289,8 @@ def usage():
               row("codex", "codex review FRAME...  an independent review of rendered frames by Codex"),
               row("", "codex plate            how a Codex imagegen plate repair works and what it sends"), "",
               "Environment: LIVING_PICTURE_PYTHON (a python3 with numpy, scipy, Pillow), LIVING_PICTURE_NODE,",
-              "CHROME_PATH (browser for capture), LIVING_PICTURE_CODEX (codex binary).",
+              "CHROME_PATH (browser for capture), LIVING_PICTURE_CODEX (codex binary),",
+              "LIVING_PICTURE_STEP_MINUTES (how long one step of new may take; default %d, 0 = no limit)." % STEP_MINUTES,
               "Docs: SKILL.md (how to work), references/invocation.md (install, CLI, batches, Codex)."]
     return "\n".join(lines) + "\n"
 
@@ -292,7 +345,7 @@ def install_state(path):
 
 
 def cmd_doctor(argv):
-    ap = argparse.ArgumentParser(prog="living-picture doctor",
+    ap = Parser(prog="living-picture doctor",
                                  description="Check what the skill's tools need on this machine and where the skill is "
                                              "installed for Claude Code, Codex and ~/.agents. Exits 1 if something required is missing.")
     g = ap.add_mutually_exclusive_group()
@@ -326,9 +379,9 @@ def cmd_doctor(argv):
         if lacking:
             others = [p for p in [sys.executable] + python_candidates()
                       if os.path.realpath(p) != os.path.realpath(py) and _has_deps(p)]
-            fix = "%s -m pip install numpy scipy pillow" % py
+            fix = install_fix(py)
             if others:
-                fix += "  (or use %s: export LIVING_PICTURE_PYTHON=%s)" % (others[0], others[0])
+                fix += "  (or use %s: export LIVING_PICTURE_PYTHON=%s)" % (others[0], q(others[0]))
             add("python", "missing", "%s %s lacks %s" % (py, v["python"], ", ".join(lacking)), fix, True)
         elif tuple(int(x) for x in v["python"].split(".")[:2]) < (3, 9):
             add("python", "old", "%s is Python %s; the tools need 3.9+" % (py, v["python"]), "set LIVING_PICTURE_PYTHON", True)
@@ -381,7 +434,7 @@ def cmd_doctor(argv):
                 add("swiftc", "missing", "xcrun finds no swiftc in %s" % devdir, "xcode-select --install")
     else:
         add("swiftc", "info", "not macOS: the Apple helpers are skipped; the other tools work")
-    helpers = sorted(glob.glob(os.path.join(SCRIPTS, "macos", "*.swift")))
+    helpers = sorted(glob.glob(os.path.join(glob.escape(SCRIPTS), "macos", "*.swift")))
     if helpers:
         states = []
         for h in helpers:
@@ -536,8 +589,9 @@ def git_root(path):
 
 def skill_fingerprint():
     h = hashlib.sha256()
-    files = sorted(glob.glob(os.path.join(SCRIPTS, "**", "*.*"), recursive=True) +
-                   glob.glob(os.path.join(ROOT, "runtime", "src", "*.js")))
+    root = glob.escape(ROOT)  # a folder name may hold [ or *
+    files = sorted(glob.glob(os.path.join(root, "scripts", "**", "*.*"), recursive=True) +
+                   glob.glob(os.path.join(root, "runtime", "src", "*.js")))
     for f in files:
         if f.endswith((".py", ".mjs", ".js", ".swift")) and "__pycache__" not in f:
             h.update(os.path.relpath(f, ROOT).encode())
@@ -545,13 +599,74 @@ def skill_fingerprint():
     return h.hexdigest()[:12]
 
 
-def run_tool(cmd):
-    """Run a picture.py command, let its log through, return its JSON."""
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, env=ENV)
-    if p.returncode:
-        sys.stdout.write(p.stdout)
-        die("%s failed (exit %d)" % (" ".join(cmd[2:4]), p.returncode), p.returncode)
-    return json.loads(p.stdout.strip().splitlines()[-1])
+def step_minutes():
+    text = os.environ.get("LIVING_PICTURE_STEP_MINUTES") or str(STEP_MINUTES)
+    try:
+        minutes = float(text)
+    except ValueError:
+        minutes = -1
+    if not 0 <= minutes < 1e6:
+        die("LIVING_PICTURE_STEP_MINUTES must be a number of minutes (0 = no limit), not %s" % text)
+    return minutes
+
+
+def run_step(args, lock=None, live=False):
+    """Run a picture.py command to its end: (exit code, stdout, stderr, None or how it went wrong). With live, what it
+    says on stderr goes straight through.
+
+    It runs in a process group of its own, so that a stop, or the time limit, also ends what the tool started (the
+    Swift helpers, sips). It holds the job's lock too: should this process be killed outright, the job stays taken until
+    the tool has ended as well."""
+    limit, start, told = 60 * step_minutes(), time.monotonic(), 60
+    try:
+        p = subprocess.Popen([tools_python()[0], PICTURE] + args, stdout=subprocess.PIPE,
+                             stderr=None if live else subprocess.PIPE, encoding="utf-8", errors="replace", env=ENV,
+                             start_new_session=True,
+                             pass_fds=() if lock is None else (lock,))
+    except OSError as e:
+        die("cannot run the Python for the tools, %s (%s): %s" % (
+            tools_python()[0], e.strerror, "fix LIVING_PICTURE_PYTHON or unset it" if os.environ.get("LIVING_PICTURE_PYTHON")
+            else "see living-picture doctor"))
+    try:
+        while True:
+            spent = time.monotonic() - start
+            try:
+                out, err = p.communicate(timeout=max(0.05, min([told - spent] + ([limit - spent] if limit else []))))
+                break
+            except subprocess.TimeoutExpired:
+                spent = time.monotonic() - start
+                if limit and spent >= limit:
+                    return -1, "", "", ("not finished after %g minutes, so it was stopped. Close other programs and try "
+                                        "again, or use a smaller copy of the picture; LIVING_PICTURE_STEP_MINUTES=%d "
+                                        "allows more time" % (step_minutes(), max(60, 4 * step_minutes())))
+                if spent >= told:
+                    told += 60
+                    sys.stderr.write("living-picture new: still working (%s, %d min; Ctrl-C stops it and takes back what "
+                                     "it has made) ...\n" % (args[0], round(spent / 60)))
+                    sys.stderr.flush()
+    finally:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait(timeout=10)  # one stuck on a dead network disk ends later, by itself
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if p.returncode == 0:
+        return 0, out, err, None
+    how = ("killed by signal %d%s" % (-p.returncode, " (out of memory?)" if p.returncode == -9 else "")
+           if p.returncode < 0 else "exit %d" % p.returncode)
+    said = last_json(out).get("error")
+    said = [str(said)] if said else [ln.strip()[:300] for ln in (err or "").splitlines() if ln.strip()][-3:]
+    return p.returncode, out, err, how + (": " + " | ".join(said) if said else "")
+
+
+def run_tool(args, lock=None):
+    """A step that `new` cannot do without: its JSON, or the end of the run with the tool's own reason."""
+    code, out, _, how = run_step(args, lock, live=True)
+    if how:
+        said = last_json(out).get("error")
+        die(said if said else "picture.py %s: %s" % (args[0], how), code if code > 0 else 1)
+    return last_json(out)
 
 
 def last_json(text):
@@ -563,13 +678,29 @@ def last_json(text):
     return o if isinstance(o, dict) else {}
 
 
-def write_text(path, text):
-    """Replace a file in one step, so an interrupted write never leaves half a notes.md."""
+def write_text(path, text, new=False):
+    """Replace a file in one step, so an interrupted write never leaves half a notes.md. With new, make it instead, and
+    raise FileExistsError when there is one already."""
     tmp = "%s.%d.tmp" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, path)
+            f.flush()
+            os.fsync(f.fileno())  # after a power loss the name must not point at an empty file
+        if not new:
+            os.replace(tmp, path)
+            return
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError:  # a disk without hard links (exFAT, some network folders)
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(text)
+    except OSError as e:
+        if e.filename in (None, tmp):
+            e.filename = path  # the file that was wanted, in the message
+        raise
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -591,12 +722,130 @@ def add_to_section(text, heading, line):
 PENDING = "living-picture new 正在准备这个工作目录"
 NOTES_PENDING = """# 工作笔记：{stem}
 
-<!-- {mark}（{date}）。如果它停在这里没有完成：确认没有别的运行在用这个目录，删掉本文件再运行一次。 -->
+<!-- {mark}（{date}）。如果它停在这里没有完成：{then}。 -->
 
 ## 原图身份
 - 原图：{source}
 - sha256：{sha}
 """
+# What the placeholder tells a reader to do. The first says that the run which wrote it held the folder's lock (lock_job),
+# so once the lock is free that run is over. The second is what versions without the lock wrote, and what is still
+# written on a disk that has no locks: nobody can tell from outside whether such a run is alive.
+LOCKED_THEN = "再运行一次同样的命令即可，上次留下的会自动清理"
+BY_HAND_THEN = "确认没有别的运行在用这个目录，删掉本文件再运行一次"
+PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n" % PENDING)
+UNLOCKED_IDLE = 3600  # seconds without a change after which a placeholder of the second kind counts as abandoned
+HIDDEN = ".living-picture-new-"
+MADE = ("look.jpg", "clean.png", "clean-review.jpg", RECT, RECT_REVIEW)  # beside notes.md and work/picture.png
+MOVING = "moving.json"  # in the hidden folder: what is being moved into the job, so that it can be taken back
+
+
+def is_pending(text):
+    """Whether a notes.md is still the placeholder (perhaps with a reader's own lines), not the notes of a finished job."""
+    return bool(re.search(r"^<!-- %s（" % PENDING, text, re.M)) and not re.search(r"^## 工作尺寸", text, re.M)
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return ""
+
+
+HELD = "held"
+
+
+def lock_job(job):
+    """Lock the job folder for this run: its descriptor, to keep open; HELD when another run has it; None on a disk
+    without such locks (some network folders).
+
+    The system frees the lock when the last process that holds it ends, however it ends. So a crash, a kill or a power
+    loss never leaves one behind, no process number has to be trusted (they are used again), and of two runs that start
+    at the same moment exactly one gets it."""
+    for _ in range(20):
+        fd = None
+        try:
+            fd = os.open(job, os.O_RDONLY)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.path.samestat(os.fstat(fd), os.stat(job)):
+                return fd
+        except BlockingIOError:
+            os.close(fd)
+            return HELD
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if fd is None:
+                raise
+            os.close(fd)
+            return None
+        if fd is not None:
+            os.close(fd)
+        os.makedirs(job, exist_ok=True)  # a run that failed has just taken back the folder it had made
+    return HELD
+
+
+def hidden_folders(job):
+    return [d for d in sorted(glob.glob(os.path.join(glob.escape(job), HIDDEN + "*"))) if os.path.isdir(d) and not os.path.islink(d)]
+
+
+def idle(paths):
+    """Seconds since the last change of these files and of everything in these folders."""
+    last = 0
+    for p in paths:
+        for q_ in [p] + [os.path.join(b, n) for b, ds, fs in os.walk(p) for n in ds + fs]:
+            try:
+                last = max(last, os.lstat(q_).st_mtime)
+            except OSError:
+                pass
+    return time.time() - last
+
+
+def clear_hidden(job, folders, undo):
+    """Remove these hidden folders of runs that are over. With undo the job was never finished: also take back the files
+    such a run had begun to move in, known by the sha256 it noted first, so a file changed since then stays. Nothing
+    that `new` did not make is removed; returns the names of folders that hold something else."""
+    kept = []
+    for d in folders:
+        plan = last_json(read_text(os.path.join(d, MOVING))) if undo else {}
+        for name, digest in (plan.get("files") or {}).items():
+            p = os.path.join(job, name)
+            if name in MADE + ("work/picture.png",) and os.path.isfile(p) and sha256(p) == digest:
+                os.remove(p)
+        if plan.get("made_work"):
+            try:
+                os.rmdir(os.path.join(job, "work"))
+            except OSError:
+                pass
+        for base, _, files in os.walk(d, topdown=False):
+            for n in files:
+                if n in MADE + ("picture.png", "notes.md", MOVING) or re.match(r"\.\d+-|notes\.md\.\d+\.tmp$", n):
+                    os.remove(os.path.join(base, n))
+            try:
+                os.rmdir(base)
+            except OSError:
+                pass
+        if os.path.isdir(d):
+            kept.append(os.path.basename(d))
+    return kept
+
+
+def clear_unfinished(job, text):
+    """Take back what a `new` that was cut off left in job, the claim (notes.md, its text given) last, so that being cut
+    off here as well changes nothing. Returns what to tell the person."""
+    kept = clear_hidden(job, hidden_folders(job), undo=True)
+    notes, said = os.path.join(job, "notes.md"), "an earlier `new` was cut off in this folder; what it had left was removed"
+    if PLACEHOLDER.fullmatch(text):
+        os.remove(notes)
+    else:
+        n = 1
+        while os.path.lexists(os.path.join(job, "notes-unfinished%s.md" % ("" if n == 1 else "-%d" % n))):
+            n += 1
+        other = "notes-unfinished%s.md" % ("" if n == 1 else "-%d" % n)
+        os.rename(notes, os.path.join(job, other))
+        said += "; its notes.md had been written in, so it is kept as %s" % other
+    return said + ("; %s holds files that `new` did not make and stays" % ", ".join(kept) if kept else "")
 
 
 def png_size(path):
@@ -617,11 +866,7 @@ def job_state(job):
     held = [n for n, p in (("notes.md", notes), ("work/picture.png", pic)) if os.path.exists(p)]
     if not held:
         return None
-    try:
-        with open(notes, encoding="utf-8") as f:
-            text = f.read()
-    except (OSError, ValueError):
-        text = ""
+    text = read_text(notes)
     source = re.search(r"^- 原图：(.+)$", text, re.M)
     sha = re.search(r"^- sha256：([0-9a-f]{64})\s*$", text, re.M)
     size = png_size(pic)
@@ -631,14 +876,15 @@ def job_state(job):
     made = FROM.findall(text)  # the last "工作图由 … 准备" that new or --reprepare wrote
     rec = RECT_FROM.findall(text)  # the last record of what rectified.png was corrected from
     return {"held": held, "source": source.group(1).strip() if source else None, "sha256": sha.group(1) if sha else None,
-            "pending": PENDING in text, "size": size, "prepared_from": made_from(made[-1]) if made else None,
+            "pending": is_pending(text), "text": text, "size": size, "prepared_from": made_from(made[-1]) if made else None,
             "rectified": (rec[-1][0], ORIGIN[rec[-1][1]]) if rec else None}
 
 
 def held_message(job, st, sha):
     if st["pending"]:
         return ("another `living-picture new` is preparing %s, or one stopped there before finishing (notes.md is still "
-                "its placeholder, for %s); if no run is working there, delete that notes.md and run again" % (job, st["source"]))
+                "its placeholder, for %s), and which of the two cannot be told here; if no run is working there, delete "
+                "that notes.md and run again" % (job, st["source"]))
     where = "%s already holds a job (%s)" % (job, ", ".join(st["held"]))
     if not st["sha256"]:
         return where + " whose picture cannot be confirmed: its notes.md has no sha256 line"
@@ -650,71 +896,59 @@ def held_message(job, st, sha):
 
 def on_grid(job):
     """Files of a job that refer to work/picture.png's pixel grid."""
-    return sorted(os.path.basename(p) for p in glob.glob(os.path.join(job, "*.json"))) + \
+    return sorted(os.path.basename(p) for p in glob.glob(os.path.join(glob.escape(job), "*.json"))) + \
         [n for n in ("work/layers", "work/review", "work/vision", "out") if os.path.exists(os.path.join(job, n))]
 
 
-def find_watermark(image, tmp):
+def find_watermark(image, tmp, lock=None):
     """Run picture.py dewatermark on the picture into tmp. Returns its report with "search" set to "removed"
     (clean.png and clean-review.jpg are then in tmp), "none found" (its exit 4) or "failed": a crash, an
     out-of-memory kill or an unreadable file is reported with the tool's last words, never taken for "none found"."""
-    py, _ = tools_python()
     sys.stderr.write("living-picture new: looking for a share-platform watermark in the lower right "
                      "(--keep-watermark skips this) ...\n")
     sys.stderr.flush()
-    p = subprocess.run([py, PICTURE, "dewatermark", image, "--out", os.path.join(tmp, "clean.png")],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
-    rep = last_json(p.stdout)
-    if p.returncode == 0 and rep.get("found") and os.path.isfile(os.path.join(tmp, "clean.png")):
+    code, out, _, how = run_step(["dewatermark", image, "--out", os.path.join(tmp, "clean.png")], lock)
+    rep = last_json(out)
+    if code == 0 and rep.get("found") and os.path.isfile(os.path.join(tmp, "clean.png")):
         return dict(rep, search="removed")
-    if p.returncode in (0, 4) and rep.get("found") is False:
+    if code in (0, 4) and rep.get("found") is False:
         return {"search": "none found"}
-    how = ("killed by signal %d%s" % (-p.returncode, " (out of memory?)" if p.returncode == -9 else "")
-           if p.returncode < 0 else "exit %d" % p.returncode)
-    said = [ln.strip()[:300] for ln in ("%s\n%s" % (rep.get("error") or "", p.stderr or "")).splitlines() if ln.strip()]
-    return {"search": "failed", "detail": "picture.py dewatermark: %s%s" % (how, ": " + " | ".join(said[-3:]) if said else "")}
+    return {"search": "failed", "detail": "picture.py dewatermark: %s" % (how or "no report")}
 
 
-def correct_photo(src, tmp, max_side):
+def correct_photo(src, tmp, max_side, lock=None):
     """Run picture.py rectify on src (the picture, or its watermark repair) into tmp. Returns its report with "run" set
     to "corrected" (rectified.png and rectified-review.jpg are then in tmp), "nothing to correct" (its exit 4: a flat
     scan or screenshot, or no artwork boundary found with confidence) or "failed": a crash, an out-of-memory kill or an
     unreadable file is reported with the tool's last words, never taken for "nothing to correct"."""
-    py, _ = tools_python()
     sys.stderr.write("living-picture new: looking for a photographed artwork to crop, straighten and even out "
                      "(--as-is skips this) ...\n")
     sys.stderr.flush()
     out, sheet = os.path.join(tmp, RECT), os.path.join(tmp, RECT_REVIEW)
-    p = subprocess.run([py, PICTURE, "rectify", src, "--out", out, "--review", sheet, "--max", str(max_side)],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV)
-    rep = last_json(p.stdout)
-    if p.returncode == 0 and rep.get("changed") and os.path.isfile(out):
+    code, said, _, how = run_step(["rectify", src, "--out", out, "--review", sheet, "--max", str(max_side)], lock)
+    rep = last_json(said)
+    if code == 0 and rep.get("changed") and os.path.isfile(out):
         return dict(rep, run="corrected")
     for f in (out, sheet):             # exit 4 writes nothing; a run that failed may have left part of a file
         if os.path.exists(f):
             os.remove(f)
-    if p.returncode == 4 and rep.get("changed") is False:
+    if code == 4 and rep.get("changed") is False:
         return dict(rep, run="nothing to correct")
-    how = ("killed by signal %d%s" % (-p.returncode, " (out of memory?)" if p.returncode == -9 else "")
-           if p.returncode < 0 else "exit %d" % p.returncode)
-    said = [ln.strip()[:300] for ln in ("%s\n%s" % (rep.get("error") or "", p.stderr or "")).splitlines() if ln.strip()]
-    return {"run": "failed", "detail": "picture.py rectify: %s%s" % (how, ": " + " | ".join(said[-3:]) if said else "")}
+    return {"run": "failed", "detail": "picture.py rectify: %s" % (how or "no report")}
 
 
-def prepare_into(job, image, max_side, source=None, search=False, rectify_max=None):
+def prepare_into(job, image, max_side, source=None, search=False, rectify_max=None, lock=None):
     """prepare + look into a fresh hidden folder inside the job, so nothing in place changes unless all succeed.
     It prepares `source` (default: the picture). With `search` it then looks for a share-platform watermark on the
     picture, if the picture is no larger than platforms deliver; with `rectify_max` it then runs the photo correction
     (picture.py rectify, its output capped at that longer side) on the repaired copy or the picture. When either step
     wrote a copy, it prepares again from the last one. Returns (tmp, prepare report, look report, watermark report or
     None, rectify report or None, the picture's own [width, height])."""
-    tmp = tempfile.mkdtemp(prefix=".living-picture-new-", dir=job)
+    tmp = tempfile.mkdtemp(prefix=HIDDEN, dir=job)
     try:
-        py, _ = tools_python()
-
         def prepare(src):
-            return run_tool([py, PICTURE, "prepare", src, "--out", os.path.join(tmp, "work")] +
-                            (["--max", str(max_side)] if max_side else []))
+            return run_tool(["prepare", src, "--out", os.path.join(tmp, "work")] +
+                            (["--max", str(max_side)] if max_side else []), lock)
         first = src = source or image
         prep = prepare(first)
         # prepare reads every format the tools read, so its scale gives the picture's own size before the search
@@ -728,34 +962,41 @@ def prepare_into(job, image, max_side, source=None, search=False, rectify_max=No
                                 "only pictures up to %d px are searched (the search runs at full resolution)"
                                 % (side, WATERMARK_MAX_SIDE)}
             else:
-                wm = find_watermark(image, tmp)
+                wm = find_watermark(image, tmp, lock)
                 if wm["search"] == "removed":
                     src = os.path.join(tmp, "clean.png")
         if rectify_max:
             # after the watermark step: a platform's mark belongs to the posted image's corner, not to the work
-            rf = correct_photo(src, tmp, rectify_max)
+            rf = correct_photo(src, tmp, rectify_max, lock)
             if rf["run"] == "corrected":
                 src = os.path.join(tmp, RECT)
         if src != first:
             prep = prepare(src)
-        look = run_tool([py, PICTURE, "look", prep["picture"], "--out", os.path.join(tmp, "look.jpg")])
+        look = run_tool(["look", prep["picture"], "--out", os.path.join(tmp, "look.jpg")], lock)
         return tmp, prep, look, wm, rf, own
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
 
-def move_in(tmp, job):
-    """Put what prepare_into made in its place: same file system, so each file is swapped in one step."""
+def move_in(tmp, job, notes=None):
+    """Put what prepare_into made in its place: same file system, so each file is swapped in one step. With notes, the
+    text of a new job's notes.md, that file goes last: it is what makes the job finished, and until then MOVING says
+    what a later run has to take back."""
     work = os.path.join(job, "work")
+    # the copies are there only when a platform watermark was removed, or the photo corrected
+    names = ["work/" + n for n in sorted(os.listdir(os.path.join(tmp, "work")))] + \
+        [n for n in MADE if os.path.exists(os.path.join(tmp, n))]
+    if notes is not None:
+        write_text(os.path.join(tmp, "notes.md"), notes)
+        write_text(os.path.join(tmp, MOVING), json.dumps({"files": {n: sha256(os.path.join(tmp, n)) for n in names},
+                                                          "made_work": not os.path.isdir(work)}))
+        for n in names:  # on the disk itself before the notes say that the job is there
+            with open(os.path.join(tmp, n), "rb") as f:
+                os.fsync(f.fileno())
     os.makedirs(work, exist_ok=True)
-    for n in os.listdir(os.path.join(tmp, "work")):
-        os.replace(os.path.join(tmp, "work", n), os.path.join(work, n))
-    os.replace(os.path.join(tmp, "look.jpg"), os.path.join(job, "look.jpg"))
-    # present only when a platform watermark was removed, or the photo corrected
-    for n in ("clean.png", "clean-review.jpg", RECT, RECT_REVIEW):
-        if os.path.exists(os.path.join(tmp, n)):
-            os.replace(os.path.join(tmp, n), os.path.join(job, n))
+    for n in names + (["notes.md"] if notes is not None else []):
+        os.replace(os.path.join(tmp, n), os.path.join(job, n))
 
 
 # What notes.md records about the working copy's source; `--reprepare` reads the last one back.
@@ -936,7 +1177,7 @@ def rectify_summary(rf, job, rect_in):
 
 
 def cmd_new(argv):
-    ap = argparse.ArgumentParser(prog="living-picture new",
+    ap = Parser(prog="living-picture new",
                                  description="Start a job folder for one picture: remove a share-platform watermark if one is "
                                              "found (pictures up to %d px on the longer side are searched), correct a casual photo "
                                              "of the work (picture.py rectify: crop it from the wall, frame, mat or table round it, "
@@ -975,9 +1216,14 @@ def cmd_new(argv):
                          "rectified-review.jpg; it leaves a flat scan or screenshot alone). With --reprepare: prepare without "
                          "the job's rectified.png, which is renamed rectified-unused.png")
     a = ap.parse_args(argv)
-    image = os.path.abspath(os.path.expanduser(a.image))
-    if not os.path.isfile(image):
-        die("no such picture: %s" % image)
+    image = os.path.abspath(os.path.expanduser(a.image)) if a.image else ""
+    why = errors.picture_problem(image)
+    if why:
+        die(why)
+    if a.max is not None and a.max < 1:
+        die("--max must be 1 or more, not %d" % a.max)
+    if a.job is not None and not a.job.strip():
+        die("--job is empty: name a folder, or leave it out")
     stem = re.sub(r"\s+", "-", os.path.splitext(os.path.basename(image))[0]).strip("-") or "picture"
     job = os.path.abspath(os.path.expanduser(a.job or stem))
     if os.path.exists(job) and not os.path.isdir(job):
@@ -992,17 +1238,38 @@ def cmd_new(argv):
     if problems and not a.force:
         die("; ".join(problems) + ". Choose another --job, or pass --force if this is intended.")
     sha = sha256(image)
+    warnings = []
+    created = not os.path.isdir(job)
+    if created and a.reprepare:
+        die("%s holds no job to re-prepare (there is no such folder); drop --reprepare to start one" % job)
+    os.makedirs(job, exist_ok=True)
+    lock = lock_job(job)  # held until this process ends
     st = job_state(job)
+    if lock == HELD:
+        die("another `living-picture new` is working in %s right now%s. Nothing was changed. Wait until it has finished, or "
+            "choose another --job." % (job, " (for %s)" % st["source"] if st and st["source"] else ""))
+    folders = hidden_folders(job)
+    if st and st["pending"] and lock is not None and not a.reprepare and (
+            LOCKED_THEN in st["text"] or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
+        warnings.append(clear_unfinished(job, st["text"]))
+        st = job_state(job)
+    elif folders and lock is not None and not (st and st["pending"]) and idle(folders) > UNLOCKED_IDLE:
+        clear_hidden(job, folders, undo=False)  # left when a finished job's --reprepare was cut off, or its last step
     if st and not a.reprepare:
         if st["pending"]:
             die(held_message(job, st, sha) + ". Nothing was changed.")
         die(held_message(job, st, sha) + ". Nothing was changed. Continue that job%s, or choose another --job." % (
             " (or redo its working copy with --reprepare)" if st["sha256"] == sha else " only if it is yours"))
+    taken = [n for n in MADE if os.path.lexists(os.path.join(job, n))]
+    if taken and not a.reprepare:
+        die("%s already has %s, which `new` would write over. Nothing was changed. Move %s away, or choose another --job."
+            % (job, " and ".join(taken), "it" if len(taken) == 1 else "them"))
     if a.reprepare and not st:
         die("%s holds no job to re-prepare (no notes.md or work/picture.png); drop --reprepare to start one" % job)
+    if a.reprepare and st["pending"] and lock is not None and LOCKED_THEN in st["text"]:
+        die("the job in %s was never finished: run the same command without --reprepare" % job)
     if a.reprepare and (st["pending"] or st["sha256"] != sha):
         die(held_message(job, st, sha) + ". --reprepare only redoes the working copy of a job for this same picture.")
-    warnings = []
     for d in (os.path.join(HOME, "Library", "Mobile Documents"), os.path.join(HOME, "Library", "CloudStorage")):
         if inside(job, d):
             warnings.append("the job folder is inside %s: a sync service will upload what is written there" % tilde(d))
@@ -1048,7 +1315,7 @@ def cmd_new(argv):
         source = rect if use_rect else clean if has_clean and not a.keep_watermark else image
         name = RECT if source == rect else "clean.png" if source == clean else "picture"
         tmp, prep, look, _, _, _ = prepare_into(job, image, a.max or (max(old) if old else None),  # by default the job's own size
-                                                source=source)
+                                                source=source, lock=lock)
         try:
             new = list(prep["size"])
             resized = bool(old) and new != list(old)
@@ -1121,27 +1388,23 @@ def cmd_new(argv):
                          ensure_ascii=False))
         return 0
 
-    created = not os.path.isdir(job)
-    os.makedirs(job, exist_ok=True)
-    try:
-        fd = os.open(notes, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    except FileExistsError:
-        st = job_state(job)
-        die((held_message(job, st, sha) if st else "another run claimed %s a moment ago" % job) +
-            ". Nothing was changed; choose another --job.")
     date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha))
-    done = moved = False
+    claim = NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha,
+                                 then=BY_HAND_THEN if lock is None else LOCKED_THEN)
+    tmp, claimed = None, False
     try:
-        tmp, prep, look, wm, rf, own = prepare_into(job, image, a.max, search=not a.keep_watermark,
-                                                    rectify_max=None if a.as_is else max(RECTIFY_MAX, a.max or 0))
-        wm, rf = wm or {"search": "kept"}, rf or {"run": "skipped"}
+        # made only if it is not there, lock or no lock: on a disk without locks this alone decides between two runs, and
+        # a version of this command from before the lock looks at nothing else
         try:
-            move_in(tmp, job)
-            moved = True
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            write_text(notes, claim, new=True)
+        except FileExistsError:
+            st = job_state(job)
+            die((held_message(job, st, sha) if st else "another run claimed %s a moment ago" % job) +
+                ". Nothing was changed; choose another --job.")
+        claimed = True
+        tmp, prep, look, wm, rf, own = prepare_into(job, image, a.max, search=not a.keep_watermark,
+                                                    rectify_max=None if a.as_is else max(RECTIFY_MAX, a.max or 0), lock=lock)
+        wm, rf = wm or {"search": "kept"}, rf or {"run": "skipped"}
         w, h = prep["size"]
         s = prep.get("scale_from_source") or 1
         corrected = rf["run"] == "corrected"
@@ -1151,23 +1414,28 @@ def cmd_new(argv):
                             source_size="；原图约 %d×%d px" % (own[0], own[1]), date=date, w=w, h=h,
                             made=size_note(name, s), skill=ROOT, fingerprint=skill_fingerprint())
         text = add_to_section(text, "资产处理", watermark_note(wm, corrected))
-        text = add_to_section(text, "资产处理", rectify_note(rf, rect_in, sha256(rect, 12) if corrected else None))
-        with open(notes, "w", encoding="utf-8") as f:  # still the placeholder this run created above
-            f.write(text)
-        done = True
-    finally:
-        if not done:  # give the folder back: a failed run must not leave a half job that blocks the next one
-            for p in ([pic, look_jpg, clean, review, rect, rect_review] if moved else []) + [notes]:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            if created:
-                for d in (os.path.join(job, "work"), job):
-                    try:
-                        os.rmdir(d)  # only when empty
-                    except OSError:
-                        pass
+        text = add_to_section(text, "资产处理", rectify_note(rf, rect_in, sha256(os.path.join(tmp, RECT), 12) if corrected else None))
+        move_in(tmp, job, notes=text)
+    except BaseException as e:
+        # Give the folder back: a failed run must not leave a half job that blocks the next one. Only when notes.md is the
+        # finished one was the last step already done (a signal can arrive right after it): then the job stays.
+        now = read_text(notes) if claimed else ""
+        if is_pending(now):
+            if tmp:
+                clear_hidden(job, [tmp], undo=True)
+            if now == claim:  # not if someone has added to it
+                os.remove(notes)
+            if isinstance(e, Stopped):
+                e.said = "what it had made so far in %s was taken back; run the same command to start again" % job
+        elif tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if created:
+            try:
+                os.rmdir(job)  # only when empty
+            except OSError:
+                pass
+        raise
+    shutil.rmtree(tmp, ignore_errors=True)
     if wm["search"] == "failed":
         warnings.append("the watermark search failed, so the picture was prepared as received: %s" % wm["detail"])
     if rf["run"] == "failed":
@@ -1216,9 +1484,7 @@ def cmd_new(argv):
 
 
 def cmd_paths(argv):
-    if argv and argv[0] in ("-h", "--help"):
-        print("usage: living-picture paths\n\nPrint where the skill's files are, as JSON.")
-        return 0
+    Parser(prog="living-picture paths", description="Print where the skill's files are, as JSON.").parse_args(argv)
     j = lambda *p: os.path.join(ROOT, *p)  # noqa: E731
     print(json.dumps({"skill": ROOT, "skill_md": j("SKILL.md"), "references": j("references"),
                       "invocation": j("references", "invocation.md"), "cli": os.path.realpath(__file__),
@@ -1238,25 +1504,68 @@ def main(argv):
             sys.stdout.write(usage())
             return 0
         cmd, rest = rest[0], ["--help"]
-    if cmd not in OWN and cmd in [n for n, _ in picture_commands()]:
-        exec_([tools_python()[0], PICTURE, cmd] + rest)
+    tools = [n for n, _ in picture_commands()]
+    if cmd not in OWN and cmd in tools:
+        exec_([tools_python()[0], PICTURE, cmd] + rest, "LIVING_PICTURE_PYTHON")
     if cmd == "capture":
         node = find_node()
         if not node:
-            die("node not found: capture needs Node 22+ (brew install node), or set LIVING_PICTURE_NODE")
+            die("node not found: capture needs Node 22+ (brew install node, or nodejs.org), or set LIVING_PICTURE_NODE")
+        code, out, err = probe([node, "--version"])
+        m = re.match(r"v(\d+)", out)
+        if not m or int(m.group(1)) < 22:  # an old Node stops at capture.mjs's syntax, with a page of its own
+            die("capture needs Node 22 or newer, and %s %s: %s" % (
+                node, "is %s" % out if m else "does not run (%s)" % (err or out or "exit %d" % code),
+                "point LIVING_PICTURE_NODE at a newer one, or unset it" if os.environ.get("LIVING_PICTURE_NODE")
+                else "get a newer one with brew upgrade node, or from nodejs.org"))
         exec_([node, CAPTURE] + rest)
     if cmd == "codex":
         exec_([sys.executable, BRIDGE] + rest)
     if cmd == "doctor":
         return cmd_doctor(rest)
     if cmd == "new":
+        stop_on_signals()
         return cmd_new(rest)
     if cmd == "paths":
         return cmd_paths(rest)
     if cmd == "vision":
         die("this copy of picture.py has no vision command (the macOS Vision helper is not part of it)")
-    die("unknown command %r (living-picture --help lists them)" % cmd)
+    if os.path.isfile(os.path.expanduser(cmd)):
+        die("%s is a picture or file, not a command. To start a job for a picture: living-picture new %s" % (cmd, q(cmd)))
+    near = difflib.get_close_matches(cmd, list(OWN) + tools, 1)
+    die("unknown command %s%s. living-picture --help lists them" % (cmd, " (did you mean %s?)" % near[0] if near else ""))
+
+
+def run(argv):
+    """main, with every way it can fail as one line on stderr. A command whose answer is JSON also gets {"error": ...} on
+    stdout, unless that is a terminal, where the line would only stand there twice."""
+    try:
+        code = main(argv)
+        sys.stdout.flush()
+        return code
+    except (Stopped, KeyboardInterrupt) as e:
+        said = getattr(e, "said", None)
+        msg, code = "stopped" + (": " + said if said else ""), 128 + (e.args[0] if e.args else signal.SIGINT)
+    except Failure as e:
+        msg, code = str(e), e.code
+    except BrokenPipeError:  # whoever read the output left early (| head)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+    except Exception as e:
+        if os.environ.get("LIVING_PICTURE_DEBUG"):
+            raise
+        msg, code = errors.plain(e), 2
+        if not isinstance(e, (OSError, MemoryError)):
+            msg = "unexpected fault, %s: %s. LIVING_PICTURE_DEBUG=1 shows where" % (type(e).__name__, e)
+    try:
+        sys.stderr.write("living-picture: %s\n" % msg)
+        if argv[:1] and argv[0] in ("new", "doctor", "paths") and not sys.stdout.isatty():
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+            sys.stdout.flush()
+    except OSError:  # the terminal itself is gone
+        pass
+    return code
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run(sys.argv[1:]))

@@ -3,10 +3,15 @@
 They pin the promises the speed work relies on: the cropped morphology equals the full-frame
 transform, and the patch fill is deterministic and matches a plain reference of its distance.
 """
+import fcntl
 import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -274,6 +279,246 @@ class SceneCheck(unittest.TestCase):
         self.assertEqual(len(self._check(scene)), 6)
         # a hook may define the channel and read the key itself
         self.assertEqual(len(self._check(scene, "world.ch.add('tlt', {}); layer.def.opacty")), 4)
+
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+CLI = os.path.join(ROOT, "bin", "living-picture")
+# A Python for the tools that stays at `rectify` for as long as the file HOLD is there, with a program of its own under it.
+SLOW = """#!/bin/sh
+if [ "$2" = rectify ] && [ -e "$HOLD" ]; then : > "$HOLD.busy"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi
+exec "$REAL_PYTHON" "$@"
+"""
+OLD_CLAIM = """# 工作笔记：p
+
+<!-- living-picture new 正在准备这个工作目录（2026-01-01 10:00）。如果它停在这里没有完成：确认没有别的运行在用这个目录，删掉本文件再运行一次。 -->
+
+## 原图身份
+- 原图：/tmp/p.png
+- sha256：%s
+""" % ("0" * 64)
+
+
+class CommandLine(unittest.TestCase):
+    """bin/living-picture and picture.py as a person meets them: odd names, bad files, a run that is stopped."""
+
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="lp 测试 'q' [a] "))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.hold, slow = os.path.join(self.d, "hold"), os.path.join(self.d, "slow-python")
+        with open(slow, "w") as f:
+            f.write(SLOW)
+        os.chmod(slow, 0o755)
+        self.env = dict(os.environ, HOME=self.d, HOLD=self.hold, REAL_PYTHON=sys.executable, LIVING_PICTURE_PYTHON=slow,
+                        OMP_NUM_THREADS="1")
+        self.pic = os.path.join(self.d, "我的 画.png")
+        Image.fromarray(np.random.default_rng(1).integers(0, 255, (24, 32, 3), np.uint8)).save(self.pic)
+        self.job = os.path.join(self.d, "job")
+
+    def new(self, *more):
+        return [sys.executable, CLI, "new", self.pic, "--job", self.job, "--keep-watermark"] + list(more)
+
+    def run_(self, cmd, **env):
+        r = subprocess.run(cmd, capture_output=True, text=True, env=dict(self.env, **env), timeout=60)
+        self.assertNotIn("Traceback", r.stderr + r.stdout)
+        return r.returncode, json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}, r.stderr
+
+    def held_new(self):
+        """A `new` that has reached rectify and waits there."""
+        open(self.hold, "w").close()
+        p = subprocess.Popen(self.new(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env,
+                             preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+        self.addCleanup(lambda: [f.close() for f in (p.stdout, p.stderr)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(lambda: os.path.exists(self.hold) and os.remove(self.hold))
+        end = time.time() + 30
+        while not os.path.exists(self.hold + ".busy") and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(self.hold + ".busy"))
+        os.remove(self.hold + ".busy")
+        return p
+
+    def free(self):
+        """Whether no process holds the job folder any more."""
+        fd = os.open(self.job, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def test_a_stopped_new_takes_back_what_it_made(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "mine.txt"), "w") as f:
+            f.write("mine")
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            p = self.held_new()
+            p.send_signal(sig)
+            out, err = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 128 + sig)
+            self.assertIn("stopped", json.loads(out)["error"])
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(os.listdir(self.job), ["mine.txt"])
+            self.assertTrue(self.free())             # the tool and what it had started are gone too
+
+    def test_a_killed_new_is_live_while_its_tool_runs_and_cleared_after(self):
+        p = self.held_new()
+        with open(os.path.join(self.job, "mine.txt"), "w") as f:
+            f.write("mine")
+        code, said, _ = self.run_(self.new("--as-is"))         # two at once: the second is refused
+        self.assertEqual((code, "right now" in said["error"]), (2, True))
+        p.kill()
+        p.wait()
+        code, said, _ = self.run_(self.new("--as-is"))         # its tool is still at work in there
+        self.assertEqual((code, "right now" in said["error"]), (2, True))
+        os.remove(self.hold)
+        end = time.time() + 30
+        while not self.free() and time.time() < end:
+            time.sleep(0.05)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "cut off" in said["warnings"][0]), (0, True))
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "mine.txt", "notes.md", "work"])
+
+    def test_an_old_claim_is_respected_until_it_is_idle(self):
+        hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
+        os.makedirs(os.path.join(hidden, "work"))
+        for p in ("notes.md", ".living-picture-new-abcd1234/work/picture.png"):
+            with open(os.path.join(self.job, p), "w", encoding="utf-8") as f:
+                f.write(OLD_CLAIM)
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 2)
+        for base, dirs, files in os.walk(self.job):
+            for n in dirs + files:
+                os.utime(os.path.join(base, n), (time.time() - 7200,) * 2)
+        with open(os.path.join(self.job, "notes.md"), "a", encoding="utf-8") as f:
+            f.write("a line of my own\n")
+        os.utime(os.path.join(self.job, "notes.md"), (time.time() - 7200,) * 2)
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes-unfinished.md", "notes.md", "work"])
+
+    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+        p = self.held_new()
+        p.kill()
+        p.wait()
+        os.remove(self.hold)
+        while not self.free():
+            time.sleep(0.05)
+        hidden = next(n for n in os.listdir(self.job) if n.startswith(".living-picture-new-"))
+        sha = "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2"          # of b"foobar"
+        with open(os.path.join(self.job, hidden, "moving.json"), "w") as f:
+            json.dump({"files": {"look.jpg": sha, "clean.png": sha}, "made_work": True}, f)
+        for n, text in (("look.jpg", "foobar"), ("clean.png", "changed since")):
+            with open(os.path.join(self.job, n), "w") as f:
+                f.write(text)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "already has clean.png" in said["error"]), (2, True))
+        self.assertEqual(os.listdir(self.job), ["clean.png"])
+
+    def test_a_tool_that_hangs_is_ended_and_named(self):
+        open(self.hold, "w").close()
+        code, said, _ = self.run_(self.new(), LIVING_PICTURE_STEP_MINUTES="0.02")
+        self.assertEqual((code, said["rectify"]["run"]), (0, "failed"))
+        self.assertIn("LIVING_PICTURE_STEP_MINUTES", said["rectify"]["detail"])
+
+    def test_new_does_not_write_over_files_that_are_there(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "look.jpg"), "w") as f:
+            f.write("mine")
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, os.listdir(self.job)), (2, ["look.jpg"]))
+        with open(os.path.join(self.job, "look.jpg")) as f:
+            self.assertEqual(f.read(), "mine")
+
+    def test_a_size_change_is_refused_in_a_folder_with_brackets_too(self):
+        self.job = os.path.join(self.d, "job [1]")
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        with open(os.path.join(self.job, "plan.json"), "w") as f:
+            f.write("{}")
+        code, said, _ = self.run_(self.new("--reprepare", "--max", "16"))
+        self.assertEqual((code, "plan.json" in said["error"]), (2, True))
+
+    def test_bad_input_is_one_line_with_a_reason(self):
+        with open(self.pic, "rb") as f:
+            whole = f.read()
+        for name, data in (("empty.jpg", b""), ("a.pdf", b"%PDF-1.4"), ("page.png", b"<!DOCTYPE html><p>"), ("folder.png", None),
+                           ("cut.png", whole[:900])):
+            path = os.path.join(self.d, name)
+            if data is None:
+                os.mkdir(path)
+            else:
+                with open(path, "wb") as f:
+                    f.write(data)
+        said = {}
+        for name in ("empty.jpg", "a.pdf", "page.png", "folder.png", "cut.png", "我的 画.jpg"):
+            path = os.path.join(self.d, name)
+            code, o, err = self.run_([sys.executable, CLI, "new", path, "--job", self.job])
+            self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(self.job)), (2, 1, False), name)
+            self.assertIn(path, o["error"])
+            said[name] = o["error"]
+        for name, word in (("empty.jpg", "0 bytes"), ("a.pdf", "PDF"), ("page.png", "web page"), ("folder.png", "folder"),
+                           ("cut.png", "damaged"), ("我的 画.jpg", "there is 我的 画.png")):
+            self.assertIn(word, said[name])
+
+    def test_picture_tools_refuse_in_json(self):
+        tool = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")]
+        out = os.path.join(self.d, "o.jpg")
+        with open(os.path.join(self.d, "plan.json"), "w") as f:
+            f.write("{}")
+        for args, word in ((["look", self.pic, "--boxx", "1"], "--box"), (["look", self.pic, "--out", out, "--points", "1,2"], "--points"),
+                           (["look", self.pic, "--out", out, "--box", "90", "90", "99", "99"], "32x24"),
+                           (["prepare", self.pic, "--out", out, "--max", "-5"], "at least 0"),
+                           (["measure", self.pic, "--near", "red"], "r,g,b"), (["palette", self.pic, "--points", "[[99,99]]"], "outside"),
+                           (["cut", os.path.join(self.d, "plan.json")], '"image"'), (["prepare", self.pic, "--out", self.pic], "in the way")):
+            code, o, _ = self.run_(tool + args)
+            self.assertEqual(code, 2, args)
+            self.assertIn(word, o["error"])
+            self.assertFalse(os.path.exists(out))
+
+    def test_a_write_that_fails_leaves_the_old_file(self):
+        import picture
+        path = os.path.join(self.d, "keep.png")
+        with open(path, "w") as f:
+            f.write("old")
+        with self.assertRaises(OSError):
+            with picture._whole(path) as (tmp,):
+                with open(tmp, "w") as f:
+                    f.write("half")
+                raise OSError(28, "No space left on device")
+        with open(path) as f:
+            self.assertEqual(f.read(), "old")
+        self.assertFalse([n for n in os.listdir(self.d) if n.endswith("-keep.png")])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_capture_refuses_what_it_would_have_ignored(self):
+        page = os.path.join(self.d, "index.html")
+        open(page, "w").close()
+        out = os.path.join(self.d, "frames")
+        for args, word in ((["--tmies", "0"], "--times"), (["--width", "abc"], "--width"), (["--times"], "needs a value"),
+                           (["--pointer", "orbti:1-3"], "--pointer"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
+            code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", out] + args)
+            self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
+            self.assertIn(word, o["error"])
+
+    def test_the_installer_says_what_it_did_not_do(self):
+        sh = ["bash", os.path.join(ROOT, "scripts", "install.sh")]
+        env = dict(self.env, CDPATH=".:/tmp", CLAUDE_CONFIG_DIR=os.path.join(self.d, ".claude"), CODEX_HOME=os.path.join(self.d, ".codex"))
+
+        def install(*args):
+            r = subprocess.run(sh + list(args), capture_output=True, text=True, env=env, cwd=ROOT)
+            return r.returncode, r.stdout, r.stderr
+        os.makedirs(os.path.join(self.d, ".claude", "skills"))
+        link = os.path.join(self.d, ".claude", "skills", "living-picture")
+        for _ in range(2):
+            self.assertEqual(install("--apply", "--with-cli")[0], 0)
+            self.assertEqual(os.path.realpath(link), os.path.realpath(ROOT))
+        os.remove(link)
+        os.symlink("/gone/living-picture", link)
+        code, out, err = install("--apply")
+        self.assertEqual((code, os.readlink(link)), (1, "/gone/living-picture"))
+        self.assertIn("rm '", out)
+        self.assertNotIn("In Claude Code", out)
+        self.assertEqual(install("--aply")[0], 2)
 
 
 if __name__ == "__main__":
