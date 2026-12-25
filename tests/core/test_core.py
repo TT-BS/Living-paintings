@@ -1019,13 +1019,62 @@ class CommandLine(unittest.TestCase):
             code, said, _ = self.run_(self.new("--as-is", *more))
             self.assertEqual((code, "no record of work/picture.png. Nothing was changed" in said["error"]), (2, True))
             self.assertEqual(self.everything(), before)
-        with open(notes, encoding="utf-8") as f:           # the way to keep it that the message gives
-            text = [ln for ln in f if not ln.startswith("<!-- living-picture new")]
-        with open(notes, "w", encoding="utf-8") as f:
-            f.writelines(text)
-        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        self.assertIn("without --reprepare", said["error"])
+        # the way to a complete job that the message gives, to the letter
+        os.rename(os.path.join(self.job, "work", "picture.png"), os.path.join(self.d, "mine.png"))
+        again = [sys.executable, CLI, "new", self.pic, "--job", self.job]
+        code, said, _ = self.run_(again)
+        self.assertEqual((code, said["watermark"]["search"], said["rectify"]["run"]), (0, "none found", "nothing to correct"))
         with open(notes, encoding="utf-8") as f:
+            text = f.read()
+        for heading in ("画意", "资产处理", "工作尺寸", "交付说明"):
+            self.assertRegex(text, r"(?m)^## .*%s" % heading)
+        with open(os.path.join(self.job, "notes-unfinished.md"), encoding="utf-8") as f:
             self.assertIn("my reading of the picture\n", f.read())
+        shutil.copyfile(self.pic, os.path.join(self.job, "clean.png"))
+        code, said, _ = self.run_(again + ["--reprepare"])
+        self.assertEqual((code, said["prepared_from"]), (0, os.path.join(self.job, "clean.png")))
+
+    def test_files_from_before_a_killed_new_are_not_work_done_since(self):
+        mine = {"package.json": "{}", "out/x/index.html": "x", "garden.json": "[]", "work/mine -->.txt": "m", "work/layers/a.png": "a"}
+        for n, text in mine.items():
+            os.makedirs(os.path.dirname(os.path.join(self.job, n)), exist_ok=True)
+            with open(os.path.join(self.job, n), "w") as f:
+                f.write(text)
+        self.killed_new()
+        open(os.path.join(self.job, "out", ".DS_Store"), "w").close()
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        for n, text in mine.items():
+            with open(os.path.join(self.job, n)) as f:
+                self.assertEqual(f.read(), text)
+        self.assertEqual(sorted(n for n in os.listdir(self.job) if "notes" in n or n.startswith(".")), ["notes.md"])
+        os.remove(os.path.join(self.job, "notes.md"))         # and once more, with changes after the kill
+        for n in ("look.jpg", "work/picture.png"):
+            os.remove(os.path.join(self.job, n))
+        self.killed_new()
+        for n in ("out/x/index.html", "plan.json"):
+            with open(os.path.join(self.job, n), "a") as f:
+                f.write("more")
+        before = self.everything()
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "no record of plan.json, out (changed since). Nothing" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+
+    def test_a_claim_cut_short_makes_every_file_count(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "package.json"), "w") as f:
+            f.write("{}")
+        self.killed_new()
+        with open(os.path.join(self.job, "notes.md"), encoding="utf-8") as f:
+            text = f.read()
+        for cut in (text[:text.index("{") + 5], text[:text.rindex("<!--")]):
+            with open(os.path.join(self.job, "notes.md"), "w", encoding="utf-8") as f:
+                f.write(cut)
+            before = self.everything()
+            code, said, _ = self.run_(self.new("--as-is"))
+            self.assertEqual((code, "left no list" in said["error"], "no record of package.json. Nothing" in said["error"]),
+                             (2, True, True))
+            self.assertEqual(self.everything(), before)
 
     def test_a_refusal_leaves_the_leftovers_of_a_finished_job_too(self):
         self.assertEqual(self.run_(self.new("--as-is"))[0], 0)

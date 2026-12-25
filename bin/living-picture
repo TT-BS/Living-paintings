@@ -728,7 +728,13 @@ NOTES_PENDING = """# 工作笔记：{stem}
 ## 原图身份
 - 原图：{source}
 - sha256：{sha}
+
+<!-- {mark_before}：{before} -->
 """
+# The placeholder ends with what stood in the folder before the run (standing), so that a later run does not take the
+# person's own files for work done since. It is written with the claim, in one step; where that is not possible (a disk
+# without hard links) and the run dies meanwhile, the line is missing or cut short, and then nothing counts as known.
+BEFORE = "开始前这里已有的文件（名称和指纹，供下次运行核对）"
 # What the placeholder tells a reader to do. The first says that the run which wrote it held the folder's lock (lock_job),
 # so once the lock is free that run is over, as far as this machine can tell: in a synced folder, and on some shares, a
 # lock is known only to the machine that took it. So the placeholder also names the machine (host), and only there is the
@@ -736,7 +742,8 @@ NOTES_PENDING = """# 工作笔记：{stem}
 # locks: nobody can tell from outside whether such a run is alive.
 LOCKED_THEN = "在同一台机器上再运行一次同样的命令即可，上次留下的会自动清理"
 BY_HAND_THEN = "确认没有别的运行在用这个目录，删掉本文件再运行一次"
-PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n" % PENDING)
+PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n"
+                         r"(?:\n<!-- %s：\{.*\} -->\n)?" % (PENDING, BEFORE))
 UNLOCKED_IDLE = 3600  # seconds without a change after which any other placeholder counts as abandoned
 HIDDEN = ".living-picture-new-"
 MADE = ("look.jpg", "clean.png", "clean-review.jpg", RECT, RECT_REVIEW)  # beside notes.md and work/picture.png
@@ -826,15 +833,45 @@ def as_noted(job, d):
             os.path.isfile(p) and not os.path.islink(p) and sha256(p) == digest]
 
 
-def not_from_new(job, folders):
-    """What stands where `new` and the steps after it write, but was not put there by the cut-off runs with these hidden
-    folders: someone has gone on with the job by hand. Other files of the person's are none of `new`'s business, nor is
-    what Finder leaves (.DS_Store)."""
-    noted, work = {n for d in folders for n in as_noted(job, d)}, os.path.join(job, "work")
-    there = [n for n in MADE if os.path.lexists(os.path.join(job, n))] + \
+def fingerprint(path):
+    """A short hash of a file's size and time of change, or of those of everything in a folder. Whole seconds: a sync
+    service or another disk may drop the rest. Not what Finder leaves (.DS_Store), nor a folder's own time, which that
+    changes too."""
+    h = hashlib.sha256()
+    for p, folder in [(path, os.path.isdir(path))] + sorted(
+            (os.path.join(b, n), n in ds) for b, ds, fs in os.walk(path) for n in ds + fs if not n.startswith(".")):
+        try:
+            st = os.lstat(p)
+            h.update(repr((os.path.relpath(p, path), folder or (st.st_size, int(st.st_mtime)))).encode())
+        except OSError:  # gone meanwhile
+            pass
+    return h.hexdigest()[:16]
+
+
+def standing(job):
+    """{name: fingerprint} of what stands where `new` and the steps after it write. Other files of the person's are none
+    of `new`'s business, nor is what Finder leaves."""
+    work = os.path.join(job, "work")
+    names = [n for n in MADE if os.path.lexists(os.path.join(job, n))] + \
         ["work/" + n for n in (sorted(os.listdir(work)) if os.path.isdir(work) else []) if not n.startswith(".")] + \
         [n for n in on_grid(job) if not n.startswith("work/")]
-    return [n for n in there if n not in noted]
+    return {n: fingerprint(os.path.join(job, n)) for n in names}
+
+
+def stood_before(text):
+    """What standing gave when the run that wrote this placeholder began; None when the placeholder does not say."""
+    m = re.search(r"^<!-- %s：(\{.*\}) -->$" % BEFORE, text, re.M)
+    try:
+        return json.loads(m.group(1)) if m else None
+    except ValueError:
+        return None
+
+
+def not_from_new(job, folders, before):
+    """What stands where `new` and the steps after it write, but was neither there before the cut-off run (before, from
+    stood_before) nor put there by it or by others with these hidden folders: someone has gone on with the job by hand."""
+    noted, before = {n for d in folders for n in as_noted(job, d)}, before or {}
+    return [n for n, mark in standing(job).items() if n not in noted and before.get(n) != mark]
 
 
 def clear_hidden(job, folders, undo):
@@ -1294,14 +1331,20 @@ def cmd_new(argv):
     folders, cleared = hidden_folders(job), None
     if st and st["pending"] and lock is not None and (
             over_here(st["text"]) or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
-        own = not_from_new(job, folders)
+        before = stood_before(st["text"])
+        own = not_from_new(job, folders, before)
         if own:
-            die("a `new` was cut off in %s, and the job seems to have been gone on with by hand since: that run has no "
-                "record of %s. Nothing was changed. To keep that work, just go on with it (once the line of notes.md that "
-                "begins with \"<!-- %s\" is deleted, `new` takes it for a job like any other, --reprepare included). To "
-                "start afresh, move the named file%s away and run this again, or choose another --job."
-                % (job, ", ".join(own[:4]) + (" and %d more" % (len(own) - 4) if len(own) > 4 else ""),
-                   PENDING, "" if len(own) == 1 else "s"))
+            named = ", ".join(n + (" (changed since)" if n in (before or {}) else "") for n in own[:20]) + (
+                " and %d more" % (len(own) - 20) if len(own) > 20 else "")
+            die("a `new` was cut off in %s, and %s: that run has no record of %s. Nothing was changed. To go on with a "
+                "complete job, move %s out of this folder and run this again%s: it does all the steps, writes notes.md with "
+                "its headings, and keeps a notes.md that you have written in as notes-unfinished.md. Then put back what you "
+                "still need: a clean.png or rectified.png of your own in place of the new one, followed by --reprepare; a "
+                "plan, scene, layers or out only if the work/picture.png they were made from is the same as the new one. Or "
+                "choose another --job."
+                % (job, "the job seems to have been gone on with by hand since" if before is not None else
+                   "it left no list of what was there before it, so work done since cannot be told from older files", named,
+                   "it" if len(own) == 1 else "them", " without --reprepare" if a.reprepare else ""))
         if a.reprepare:
             die("the job in %s was never finished: run the same command without --reprepare" % job)
         cleared = clear_unfinished(job, st["text"])
@@ -1444,7 +1487,8 @@ def cmd_new(argv):
 
     date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     claim = NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha,
-                                 host="，机器 " + host() if host() else "", then=BY_HAND_THEN if lock is None else LOCKED_THEN)
+                                 host="，机器 " + host() if host() else "", then=BY_HAND_THEN if lock is None else LOCKED_THEN,
+                                 mark_before=BEFORE, before=json.dumps(standing(job)).replace(">", "\\u003e"))
     tmp, claimed = None, False
     try:
         # made only if it is not there, lock or no lock: on a disk without locks this alone decides between two runs, and
