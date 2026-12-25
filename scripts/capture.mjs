@@ -424,8 +424,8 @@ try {
   }
   if (video) {
     const dir = path.join(out, prefix + '_frames'); fs.mkdirSync(dir, { recursive: true });
-    // frames left by an earlier, longer run would be encoded after this run's own
-    for (const f of fs.readdirSync(dir)) if (/^v_\d{5}\.(jpg|png)$/.test(f)) fs.rmSync(path.join(dir, f));
+    const clear = () => { for (const f of fs.readdirSync(dir)) if (/^v_\d{5}\.(jpg|png)$/.test(f)) fs.rmSync(path.join(dir, f)); };
+    clear();     // frames left by an earlier, longer run would be encoded after this run's own
     await evaluate('window.__lp.seek(0, window.__lp.script)'); tick = 0;
     const n = Math.round(video * fps);
     for (let i = 0; i < n; i++) await grab(path.join(dir, `v_${String(i).padStart(5, '0')}.${ext}`), tickOf(i / fps));
@@ -470,7 +470,7 @@ try {
     if (!failed) fs.renameSync(mp4, done);
     fs.rmSync(mp4, { force: true });
     if (failed) { result.video_error = failed + '; frames kept in ' + dir; process.exitCode = 1; console.error('capture: no video: ' + result.video_error); }
-    else { result.video = done; if (!A['keep-frames']) fs.rmSync(dir, { recursive: true, force: true }); }
+    else { result.video = done; if (!A['keep-frames']) { clear(); try { fs.rmdirSync(dir); } catch (e) { /* it holds something else: not ours to remove */ } } }
   }
   const errs = events.filter((e) => e.method === 'Runtime.exceptionThrown').map((e) => e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text);
   if (errs.length) result.page_errors = errs.slice(0, 5);
