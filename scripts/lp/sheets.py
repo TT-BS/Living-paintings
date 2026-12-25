@@ -39,11 +39,16 @@ def motion_map(frames):
     return Image.fromarray(io.to_u8(out)), stats
 
 
+def _frame(path, mode):
+    with io.decoding(path):
+        return Image.open(path).convert(mode)
+
+
 def rhythm(paths, out, box=None):
     """How much the picture changes from each frame to the next, as a bar chart
     over time. Rests show as low bars, events as peaks: a flat even band means
     constant motion with no events, an exactly repeating pattern means a loop."""
-    frames = [Image.open(p).convert("L") for p in paths]
+    frames = [_frame(p, "L") for p in paths]
     if box:
         b = [int(v) for v in box]
         frames = [f.crop((b[0], b[1], b[2], b[3])) for f in frames]
@@ -74,7 +79,7 @@ def rhythm(paths, out, box=None):
 
 
 def contact(paths, out, cols=0, max_side=1800, labels=True, motion=False, box=None, order=False, zoom=1.0):
-    frames = [Image.open(p).convert("RGB") for p in paths]
+    frames = [_frame(p, "RGB") for p in paths]
     if box:
         b = [int(v) for v in box]
         frames = [f.crop((b[0], b[1], b[2], b[3])) for f in frames]

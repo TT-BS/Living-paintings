@@ -98,7 +98,7 @@ def part_alpha(rgb, part, s, default_feather):
             raise ValueError("mask parts need an image path")
         if not os.path.isabs(path):
             path = os.path.join(_CONTEXT.get("plan_dir") or ".", path)
-        with Image.open(path) as im:
+        with io.decoding(path), Image.open(path) as im:
             m = np.asarray(im.convert("L"), dtype=np.float32) / 255.0
         if m.shape != rgb.shape[:2]:
             raise ValueError("mask %s is %dx%d; the working picture is %dx%d (draw masks on work/picture.png)"

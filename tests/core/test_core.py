@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from unittest import mock
 
 import numpy as np
@@ -940,6 +942,36 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(code, 2, args)
             self.assertIn(word, o["error"])
             self.assertFalse(os.path.exists(out))
+
+    def test_only_a_picture_that_did_not_decode_is_called_damaged(self):
+        import picture
+        heic, cut = os.path.join(self.d, "photo.heic"), os.path.join(self.d, "cut.png")
+        with open(heic, "wb") as f:
+            f.write(b"\0\0\0\x18ftypheic" + bytes(100))
+        with open(self.pic, "rb") as f, open(cut, "wb") as g:
+            g.write(f.read()[:900])
+        with open(os.path.join(self.d, "plan.json"), "w") as f:
+            json.dump({"image": self.pic, "layers": [{"id": "a", "parts": [{"mode": "mask", "image": "cut.png"}]}]}, f)
+        sound = Image.open(self.pic).convert("RGB")
+        out = os.path.join(self.d, "o.png")
+
+        def said(*args):
+            o = StringIO()
+            with mock.patch.object(sys, "argv", ["picture.py"] + list(args)), self.assertRaises(SystemExit) as end, \
+                    mock.patch.object(io, "_via_imageio", lambda path, why: sound), redirect_stdout(o), \
+                    redirect_stderr(StringIO()):
+                picture.main()
+            self.assertEqual(end.exception.code, 2)
+            return json.loads(o.getvalue())["error"]
+        # a photo that only ImageIO reads (a Mac's), and an option that is wrong
+        self.assertTrue(said("rectify", heic, "--corners", "1,2;3,4", "--out", out).startswith("--corners"))
+        self.assertTrue(said("look", heic, "--box", "90", "90", "99", "99", "--out", out).startswith("--box"))
+        self.assertIn("not in a format", said("sheet", self.pic, heic, "--out", out))
+        for args in (["look", cut], ["sheet", self.pic, cut], ["diff", self.pic, cut],
+                     ["cut", os.path.join(self.d, "plan.json")]):
+            what = said(*args, "--out", out)
+            self.assertIn("cannot read %s (" % cut, what)
+            self.assertIn("damaged", what)
 
     def test_a_write_that_fails_leaves_the_old_file(self):
         import picture

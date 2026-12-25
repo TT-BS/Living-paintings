@@ -5,6 +5,7 @@ also preserves straight alpha (H x W x 4). Only numpy, scipy and Pillow
 are needed. On macOS, formats Pillow cannot decode (HEIC/HEIF, AVIF, JPEG XL,
 camera RAW) are first converted with Apple ImageIO (scripts/macos/lpconvert.swift).
 """
+import contextlib
 import hashlib
 import io as _bytes
 import os
@@ -28,7 +29,24 @@ Image.MAX_IMAGE_PIXELS = None
 _NO_DECODER = re.compile(r"no codec available|decoder \S+ not available", re.I)
 
 
+@contextlib.contextmanager
+def decoding(path):
+    """Marks what fails in here as a failure to decode the picture at path. Only then may a message call the file
+    damaged: opening it again later proves nothing, as Pillow alone cannot open what ImageIO has read (HEIC, RAW)."""
+    try:
+        yield
+    except Exception as exc:
+        exc.undecoded = path        # the outermost one stays: the person's file, not the copy ImageIO made of it
+        raise
+
+
 def normalized_image(path):
+    """The picture at path as every tool sees it; see _normalized."""
+    with decoding(path):
+        return _normalized(path)
+
+
+def _normalized(path):
     """Decode, orient, and convert embedded colour profiles to sRGB.
 
     Keep alpha separate from the colour transform. Untagged images are

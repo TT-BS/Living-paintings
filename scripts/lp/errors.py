@@ -78,6 +78,9 @@ def read_error(path, e):
     if head[4:8] == b"ftyp" and head[8:12] in _VIDEO:
         return "%s is a video, not a picture: save one frame of it as PNG" % path
     said = " ".join(str(e).split())
+    if said.startswith("cannot identify image file"):      # Pillow's words, also for a sound HEIC
+        return ("cannot read %s: it is not in a format that can be read here, or its beginning is damaged. Open it in "
+                "an image program and save it as PNG" % path)
     if path in said:                       # already a whole sentence about this file (lp/imgops.py)
         return said
     return ("cannot read %s (%s): the file looks damaged or incomplete. Get it again, or open it in an image program "

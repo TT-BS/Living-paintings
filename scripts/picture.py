@@ -218,7 +218,6 @@ def cmd_cut(a):
     why = errors.picture_problem(picture)
     if why:
         _fail('the plan\'s "image": %s' % why)
-    a.image = picture                     # for _explain, should it not decode
     if a.out:
         plan["out"] = a.out
     man = layers.build(plan, os.path.dirname(os.path.abspath(a.plan)), log=lambda m: sys.stderr.write(m + "\n"))
@@ -355,19 +354,12 @@ def _inputs(a):
         list(getattr(a, "frames", None) or [])
 
 
-def _explain(e, a):
-    """An exception from a command as one line: naming the picture when one could not be decoded, and the place in the
-    code when it is not a refusal but a fault."""
-    if isinstance(e, (OSError, ValueError)) and not getattr(e, "errno", None):
-        from PIL import Image
-        for p in _inputs(a):
-            if p in str(e):
-                return errors.read_error(p, e)
-            try:
-                with Image.open(p) as im:
-                    im.load()
-            except Exception as why:
-                return errors.read_error(p, why if isinstance(e, Image.UnidentifiedImageError) else e)
+def _explain(e):
+    """An exception from a command as one line: naming the picture when one could not be decoded (lp/imgops.py marks
+    that), and the place in the code when it is not a refusal but a fault."""
+    broken = (OSError, ValueError, MemoryError, SyntaxError, EOFError)        # what Pillow raises for a broken file
+    if getattr(e, "undecoded", None) and isinstance(e, broken) and not getattr(e, "errno", None):
+        return errors.read_error(e.undecoded, e)
     said = errors.plain(e)
     tb, at, own = e.__traceback__, None, False
     while tb:
@@ -545,7 +537,7 @@ def main():
     except Exception as e:
         if os.environ.get("LIVING_PICTURE_DEBUG"):
             raise
-        _fail(_explain(e, a))
+        _fail(_explain(e))
 
 
 if __name__ == "__main__":
