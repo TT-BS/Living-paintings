@@ -90,15 +90,22 @@ LP.mount = function (target, scene, opts) {
   function showMotion() { canvas.style.opacity = '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
   // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and filter follow.
   var look = getComputedStyle(fallback), fit = 'fill', laid = '';
+  // The image's place in p, which something of ours is positioned in. The image's own offsetParent can be a table cell on the way there.
+  function placeIn(p) {
+    var x = 0, y = 0;
+    for (var e = fallback; e && e !== p; e = e.offsetParent) { if (e !== fallback) { x += e.clientLeft; y += e.clientTop; } x += e.offsetLeft; y += e.offsetTop; }
+    return [x, y];
+  }
   function place() {
     if (canvas === el) return;
-    var p = canvas.offsetParent, w = fallback.offsetWidth, h = fallback.offsetHeight, x = fallback.offsetLeft, y = fallback.offsetTop;
+    var p = canvas.offsetParent, w = fallback.offsetWidth, h = fallback.offsetHeight;
     if (!p || !w || !h) return;
+    var at = placeIn(p), x = at[0], y = at[1];
     var key = [x, y, w, h, p.clientWidth, p.clientHeight, look.objectFit, look.filter, look.borderTopLeftRadius].join();
     if (key === laid) return;
     laid = key;
     var c = canvas.style, px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
-    var fx = r.left - q.left - p.clientLeft, fy = r.top - q.top - p.clientTop;
+    var fx = r.left - q.left - p.clientLeft + p.scrollLeft, fy = r.top - q.top - p.clientTop + p.scrollTop;
     // fractions of a pixel, unless a transform makes the rectangle mean something else
     if (Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 && Math.abs(fx - x) < 1 && Math.abs(fy - y) < 1) { w = r.width; h = r.height; x = fx; y = fy; }
     var l = px('borderLeftWidth') + px('paddingLeft'), t = px('borderTopWidth') + px('paddingTop'), full = [w, h];
@@ -106,7 +113,10 @@ LP.mount = function (target, scene, opts) {
     x += l; y += t; w -= l + right; h -= t + bottom;
     var whole = Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - p.clientWidth) < 1 && Math.abs(h - p.clientHeight) < 1;
     c.left = whole ? '0' : x + 'px'; c.top = whole ? '0' : y + 'px'; c.width = whole ? '100%' : w + 'px'; c.height = whole ? '100%' : h + 'px';
-    if (btn && p === el) { btn.style.right = whole ? '8px' : p.clientWidth - x - w + 8 + 'px'; btn.style.bottom = whole ? '8px' : p.clientHeight - y - h + 8 + 'px'; }
+    if (btn) {      // in the picture's lower right corner, counted from the left and top: the container may be an inline link, which has no width
+      var b = btn.style, own = p === el ? [x - l, y - t] : placeIn(el); whole = whole && p === el;
+      b.right = b.bottom = whole ? '8px' : 'auto'; b.left = whole ? 'auto' : own[0] + l + w - 38 + 'px'; b.top = whole ? 'auto' : own[1] + t + h - 38 + 'px';
+    }
     // the corners of the content: those of the border box (which percentages refer to) less the border and padding beside each
     [['TopLeft', l, t], ['TopRight', right, t], ['BottomRight', right, bottom], ['BottomLeft', l, bottom]].forEach(function (k) {
       var name = 'border' + k[0] + 'Radius', r = look[name].split(' ');
@@ -548,6 +558,7 @@ LP.mount = function (target, scene, opts) {
     inst.disposed = true; userPaused = true; clearRest(); stop(); still(); cancelLoad();
     removers.splice(0).forEach(function (remove) { remove(); });
     if (io) { io.disconnect(); io = null; }
+    if (sizes) sizes.disconnect();
     parked = false; releaseContext(true); inst.images = null;
     var ii = LP.instances.indexOf(inst); if (ii >= 0) LP.instances.splice(ii, 1);
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
@@ -626,7 +637,7 @@ LP.mount = function (target, scene, opts) {
     btn.style.cssText = 'position:absolute;right:8px;bottom:8px;width:30px;height:30px;border-radius:50%;border:0;background:rgba(20,20,20,.42);color:#fff;font:11px/30px system-ui,sans-serif;padding:0;cursor:pointer;opacity:.8;transition:opacity .25s';
     var show = function () { btn.style.opacity = '1'; }, hide = function () { if (document.activeElement !== btn) btn.style.opacity = '.8'; };
     listen(el, 'pointerenter', show); listen(el, 'pointerleave', hide); listen(btn, 'focus', show); listen(btn, 'blur', hide);
-    listen(btn, 'click', function (e) { e.stopPropagation(); if (userPaused) inst.play(); else inst.pause(); show(); }); el.appendChild(btn);
+    listen(btn, 'click', function (e) { e.stopPropagation(); e.preventDefault(); if (userPaused) inst.play(); else inst.pause(); show(); }); el.appendChild(btn);
   }
   function initialize() {
     if (inst.disposed || inst.reduced || lost) { still(); return Promise.resolve(inst); }
@@ -673,6 +684,9 @@ LP.mount = function (target, scene, opts) {
       onscreen = last.isIntersecting; wake();
     }, { rootMargin: '80px' }); io.observe(canvas);
   }
+  // drawing keeps canvas and button in place; so does this while paused, when only the button is seen
+  var sizes = typeof ResizeObserver === 'function' && canvas !== el ? new ResizeObserver(function () { if (!inst.playing && !inst.disposed) place(); }) : null;
+  if (sizes) { sizes.observe(fallback); sizes.observe(el); }
   if (mq) {
     var onMq = function () {
       if (inst.disposed) return;

@@ -90,27 +90,32 @@ async function open(html, setup, headers) {
 function equal(got, want, what) { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`); }
 
 const tests = {
-  'the moving picture covers exactly the image, whatever the page does with it': async () => {
+  'the moving picture covers exactly the image, and its button sits in the corner, whatever the page does with it': async () => {
     const layouts = {
       figure: '<figure id="figure" style="margin:20px;padding:15px;width:300px;border:1px solid"><img style="width:100%;display:block"><figcaption>Two<br>lines</figcaption></figure>',
       cover: '<div id="cover" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:cover;object-position:20% 50%"></div>',
       contain: '<div id="contain" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:contain"></div>',
       centred: '<div id="centred" style="width:500px;height:100px;text-align:center"><img style="max-height:100%"></div>',
       framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>',
-      oval: '<div id="oval" style="width:300px"><img style="width:100%;height:200px;box-sizing:border-box;border:10px solid;border-radius:50%;display:block"></div>' };
+      oval: '<div id="oval" style="width:300px"><img style="width:100%;height:200px;box-sizing:border-box;border:10px solid;border-radius:50%;display:block"></div>',
+      link: '<p>Text <a id="link" href="#x"><img style="width:240px"></a> goes on</p>',
+      cell: '<div id="cell"><table style="border-collapse:collapse"><tr><td style="border:6px solid">x</td><td style="border:6px solid;padding:13px"><img style="width:200px"></td></tr></table></div>' };
     const corner = { framed: '20px', oval: '140px 90px' };      // of the border box less the border; percentages are of each side
-    const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1200, deviceScaleFactor: 1, mobile: false }));
+    const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1600, deviceScaleFactor: 1, mobile: false }));
     for (const k in layouts) {
-      const [edge, img, canvas, look, round] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
-        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition, c.borderTopLeftRadius]; p.pause(); return r`);
-      const [x, y, w, h] = img.split(',').map(Number);
-      equal([canvas, look, round], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true, corner[k] || '0px'], k);
+      const [edge, img, canvas, look, round, button, smaller] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
+        function button() { var q = i.getBoundingClientRect(), b = document.querySelector('#${k} button').getBoundingClientRect(); return [q.right - b.right, q.bottom - b.bottom].map(Math.round); }
+        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition, c.borderTopLeftRadius, button()], width = i.style.width;
+        p.pause(); i.style.width = '150px'; await frames(3); r.push(button()); i.style.width = width; return r`).catch((e) => { throw new Error(k + ': ' + e.message); });
+      const [x, y, w, h] = img.split(',').map(Number), inset = [edge + 8, edge + 8];
+      equal([canvas, look, round, button, smaller], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true, corner[k] || '0px', inset, inset], k);
     }
     await t.close();
   },
   'a link around the image and a title over it keep working': async () => {
-    const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div>'));
-    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title'); await t.close();
+    const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div><a id="l" href="#gone"><img style="width:240px"></a>'));
+    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title');
+    equal(await t.run(`p = mount('#l'); await until(() => shows(p) === 'motion'); document.querySelector('#l button').click(); return [p.playing, location.hash]`), [false, ''], 'the button in a link pauses and does not follow it'); await t.close();
   },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
