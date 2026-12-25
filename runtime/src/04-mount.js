@@ -47,19 +47,19 @@ LP.restContract = function (scene) {
 /* What the page says about every canvas or button, or about every child of a figure, is not meant for ours. */
 LP.BARE = 'margin:0;border:0;padding:0;min-width:0;min-height:0;max-width:none;max-height:none;box-sizing:border-box;box-shadow:none;transform:none;animation:none;';
 /* The page's own rules count neighbours ("img + figcaption", ":last-child", "> * + *"), and an element of ours is one more.
-   So put it at the first of the given places where nothing beside the picture changes its style or size, or else at the first.
+   So put it at the first of the given places where nothing beside the picture changes its style or size, or else at the usual one.
    Styles are compared too, not only sizes, because the picture may be in a closed dialog or tab. */
 LP.TELLTALES = ('display position cssFloat order width height marginTop marginRight marginBottom marginLeft paddingTop paddingRight paddingBottom paddingLeft ' +
   'borderTopWidth borderRightWidth borderBottomWidth borderLeftWidth borderTopLeftRadius borderBottomLeftRadius color backgroundColor opacity ' +
   'fontSize fontWeight fontStyle textAlign transform gridColumnStart gridRowStart').split(' ');
-LP.tuckIn = function (node, parent, beside, places) {
+LP.tuckIn = function (node, parent, beside, places, usual) {
   var near = [parent, beside, beside.previousElementSibling, beside.nextElementSibling, parent.firstElementChild, parent.lastElementChild].filter(function (e, i, all) { return e && all.indexOf(e) === i; });
   function seen() {
     return near.map(function (e) { var s = getComputedStyle(e), r = e.getBoundingClientRect(); return [r.left, r.top, LP.TELLTALES.map(function (k) { return s[k]; })].join(); }).join();
   }
   var was = seen();
   for (var i = 0; i < places.length; i++) { parent.insertBefore(node, places[i]); if (seen() === was) return; }
-  parent.insertBefore(node, places[0]);
+  parent.insertBefore(node, usual);
 };
 LP.mount = function (target, scene, opts) {
   opts = opts || {};
@@ -100,19 +100,46 @@ LP.mount = function (target, scene, opts) {
     // to cover the canvas with; and the end, unless something there lies over the image. The image itself stays what the pointer meets.
     var places = [fallback.nextSibling];
     if (bare()) places.push(fallback);
-    if (fallback.offsetHeight && !over().length) places.push(null);
-    LP.tuckIn(canvas, fallback.parentNode, fallback, places);
+    if (fallback.offsetHeight && meeting(fallback.parentNode.children).every(function (e) { return precedes(e, fallback); })) places.push(null);
+    // Best of all before a badge that comes before the image and lies over it: of two positioned things the later one is on top.
+    var badge = flat(getComputedStyle(fallback)) && meeting(el.querySelectorAll('*')).filter(function (e) { return precedes(e, fallback) && level(e) === 0; })[0];
+    while (badge && badge.parentNode !== fallback.parentNode) badge = badge.parentNode;
+    LP.tuckIn(canvas, fallback.parentNode, fallback, badge ? [badge].concat(places) : places, places[0]);
   }
   function givesHeight() { var s = getComputedStyle(fallback); return fallback.__lpMadeFor !== el && s.display !== 'none' && !/absolute|fixed/.test(s.position); }
-  function bare() { var s = getComputedStyle(fallback); return s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.backgroundImage === 'none'; }
-  // what comes after the image and lies over it
-  function over() {
-    var a = fallback.getBoundingClientRect(), list = [];
-    for (var s = fallback.nextElementSibling; s; s = s.nextElementSibling) {
-      var b = s.getBoundingClientRect(); if (s !== canvas && s !== btn && b.left < a.right - 2 && b.right > a.left + 2 && b.top < a.bottom - 2 && b.bottom > a.top + 2) list.push(s);
-    }
-    return list;
+  function bare(e) { var s = getComputedStyle(e || fallback); return s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.backgroundImage === 'none'; }
+  // elements that lie over or under the image, wholly or in part
+  function meeting(list) { var a = fallback.getBoundingClientRect(); return [].filter.call(list, function (e) {
+    var b = e.getBoundingClientRect(); return e !== fallback && e !== canvas && e !== btn && b.left < a.right - 2 && b.right > a.left + 2 && b.top < a.bottom - 2 && b.bottom > a.top + 2;
+  }); }
+  function precedes(a, b) { return !!(a.compareDocumentPosition(b) & 4); }
+  // Painted in its turn with the text? What is positioned, faded, zoomed or masked is painted later, over all that is not.
+  function flat(s) {
+    return s.position === 'static' && !(s.opacity < 1) && !/opacity|transform|filter/.test(s.willChange) && LP.FOLLOWED.every(function (k) { return !s[k] || /^(none|normal)/.test(s[k]); });
   }
+  // null for what is painted in its turn, or else its z-index, or that of what it is in
+  function level(e) {
+    for (var z = null; e !== el; e = e.parentNode) {
+      var s = getComputedStyle(e), n = parseInt(s.zIndex, 10);
+      if (!flat(s) || !isNaN(n) && /flex|grid/.test(getComputedStyle(e.parentNode).display)) z = isNaN(n) ? z || 0 : n;
+    }
+    return z;
+  }
+  function pseudoLevel(which) { var s = getComputedStyle(el, which); return /^(none|normal|)$/.test(s.content) || s.display === 'none' || flat(s) ? null : parseInt(s.zIndex, 10) || 0; }
+  // Some of what lies over the image would be under the canvas, because that is positioned and comes later: text in the same grid cell or
+  // moved up by a negative margin; a badge before the image, a "::before" tint, that are positioned but have no z-index. Then the canvas
+  // goes below everything in the container. Not if the image covers something that would cover the canvas there, such as a grey placeholder.
+  function sinks() {
+    if (!flat(look) || look.cssFloat !== 'none' || fallback.parentNode !== el || !bare()) return false;
+    var need = pseudoLevel('::before') === 0, covers = pseudoLevel('::after') < 0;
+    meeting(el.querySelectorAll('*')).forEach(function (e) {
+      var z = level(e), before = precedes(e, z === null ? fallback : canvas);
+      if (z === (before ? 0 : null)) need = true;
+      if (before ? z === null && paints(e) : z < 0) covers = true;      // null is not below 0
+    });
+    return need && !covers;
+  }
+  function paints(e) { return !bare(e) || /^(img|video|canvas|svg)$/i.test(e.tagName) || [].some.call(e.childNodes, function (n) { return n.nodeType === 3 && /\S/.test(n.data); }); }
   function cutsOff(n) {
     var s = getComputedStyle(n); if (s.position !== 'static' || s.overflowX === 'visible' && s.overflowY === 'visible') return false;
     // not if something in it is positioned from further out: that would move
@@ -142,7 +169,7 @@ LP.mount = function (target, scene, opts) {
   // its border and its shadow. So its paint is moved out of its own box instead of hiding the element.
   function showMotion() { canvas.style.opacity = canvas !== el && look.opacity || '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
   // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and the like follow.
-  var look = getComputedStyle(fallback), fit = 'fill', laid = '', worn = '';
+  var look = getComputedStyle(fallback), fit = 'fill', laid = '', worn = '', inTurn = true;
   // The image's place in p, which something of ours is positioned in. The image's own offsetParent can be a table cell on the way there.
   function placeIn(p) {
     var x = 0, y = 0;
@@ -156,10 +183,13 @@ LP.mount = function (target, scene, opts) {
     if (p && !(w && h) && !fallback.complete && !ownsRatio && look.display !== 'none') { c.width = c.height = '0'; laid = ''; }      // still loading: do not cover the caption
     if (!p || !w || !h) return;
     if (away && c.opacity !== look.opacity) c.opacity = look.opacity;
-    var at = placeIn(p), x = at[0], y = at[1], followed = LP.FOLLOWED.map(function (k) { return look[k]; });
-    if (followed.join() !== worn) { worn = followed.join(); LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; }); }      // each frame, while something eases
+    var at = placeIn(p), x = at[0], y = at[1], followed = LP.FOLLOWED.map(function (k) { return look[k]; }), wear = followed.join() + look.opacity, turned = false;
+    if (wear !== worn) {      // each frame, while something eases
+      worn = wear; LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; });
+      turned = inTurn !== (inTurn = flat(look));
+    }
     var key = [x, y, w, h, p.clientWidth, p.clientHeight, fallback.naturalWidth, fallback.naturalHeight, window.innerWidth, look.objectFit, look.borderTopLeftRadius, look.position, look.zIndex, look.transformOrigin].join();
-    if (key === laid) return;
+    if (key === laid) { if (turned) stack(); return; }      // a fade or a zoom has begun or ended
     laid = key;
     var px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
     var fx = r.left - q.left - p.clientLeft + p.scrollLeft, fy = r.top - q.top - p.clientTop + p.scrollTop;
@@ -184,14 +214,7 @@ LP.mount = function (target, scene, opts) {
       }).join(' ');
     });
     var o = look.transformOrigin.split(' '); c.transformOrigin = parseFloat(o[0]) - l + 'px ' + (parseFloat(o[1]) - t) + 'px';
-    // a z-index counts for positioned elements and for the items of a flex box or grid; the button stays above
-    var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto';
-    // text laid over the image without being positioned (both in one grid cell, a negative margin) would be under anything positioned: go below it
-    if (z === 'auto' && look.position === 'static' && look.cssFloat === 'none' && fallback.parentNode === el && bare() && over().some(function (e) { return getComputedStyle(e).position === 'static'; })) {
-      z = '-1'; if (!ownsLayer) { ownsLayer = true; el.style.isolation = 'isolate'; }
-    }
-    c.zIndex = z;
-    if (btn) btn.style.zIndex = Math.max(parseInt(z, 10) || 0, btn.nextElementSibling ? 1 : 0) || '';
+    stack();
     fit = look.objectFit || 'fill';
     // another crop for this screen size (srcset, <picture>): the scene keeps its shape and is cropped too
     if (fit === 'fill' && fallback.naturalWidth && Math.abs(fallback.naturalWidth / fallback.naturalHeight * H / W - 1) > 0.02) fit = 'cover';
@@ -200,6 +223,16 @@ LP.mount = function (target, scene, opts) {
     if (away) fallback.style.objectPosition = given.position;      // the page may have another one for this screen size
     c.objectPosition = look.objectPosition;
     if (away) fallback.style.objectPosition = LP.IMAGE_AWAY;
+  }
+  function stack() {
+    // a z-index counts for positioned elements and for the items of a flex box or grid; the button stays above
+    var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto';
+    // The container becomes a layer of its own to stay below the canvas. Only while needed: the z-indexes in it no longer reach out of it then.
+    var sunk = z === 'auto' && sinks(); if (sunk) z = '-1';
+    if (sunk && !ownsLayer && getComputedStyle(el).isolation !== 'isolate') { ownsLayer = true; el.style.isolation = 'isolate'; }
+    if (!sunk && ownsLayer) { ownsLayer = false; el.style.isolation = ''; }
+    canvas.style.zIndex = z;
+    if (btn) btn.style.zIndex = Math.max(parseInt(z, 10) || 0, btn.nextElementSibling ? 1 : 0) || '';
   }
   // CSS pixels the whole picture takes when its box is w x h: more than the box when the page crops it (object-fit: cover)
   function shownSize(w, h) {
@@ -747,7 +780,7 @@ LP.mount = function (target, scene, opts) {
     listen(btn, 'click', function (e) { e.stopPropagation(); e.preventDefault(); if (userPaused) inst.play(); else inst.pause(); show(); });
     // last, so that it lies over all the page puts on the picture; at another place it takes a z-index for that
     var top = canvas; while (top.parentNode !== el) top = top.parentNode;
-    LP.tuckIn(btn, el, top, [null, top.nextSibling, top]); if (btn.nextElementSibling) btn.style.zIndex = '1';
+    LP.tuckIn(btn, el, top, [null, top.nextSibling, top], null); if (btn.nextElementSibling) btn.style.zIndex = '1';
   }
   function initialize() {
     if (inst.disposed || inst.reduced || lost) { still(); return Promise.resolve(inst); }

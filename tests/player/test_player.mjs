@@ -158,6 +158,17 @@ const tests = {
       [a, b, c, d, e].forEach((p) => p.destroy()); $('#tab').style.display = 'none'; out.clean = styles() === was; return out`),
     { round: [false, true], strip: true, slow: 0, tab: 80, cell: 't', clean: true }, 'cut off, scrolled along, canvas height, container height, on top, styles after unmounting'); await t.close();
   },
+  'a badge or a tint before the image stays over the picture, a placeholder and a shadow under it, and a menu reaches out of the card': async () => {
+    const img = '<img style="width:100%;display:block;grid-area:1/1">', badge = '<b style="position:absolute;left:0;top:0">New</b>', cards = {
+      badge: badge + img, inner: `<div style="grid-area:1/1;align-self:start;position:relative">${badge}</div>${img}`, tint: img, grey: `<i style="grid-area:1/1;background:#999"></i>${img}`, both: `<i style="grid-area:1/1;background:#999"></i>${badge}${img}`,
+      space: `<i style="grid-area:1/1"></i>${img}<p style="grid-area:1/1">Title</p>`, slab: badge + img, menu: `${badge}${img}<u style="position:absolute;z-index:9;top:80px;left:60px;height:60px">Menu</u>`, faded: badge + img, odd: badge + img };
+    const css = 'p { margin: 0 } .c { position: relative; display: grid; width: 120px } #tint::before { content: ""; position: absolute; inset: 0 } #slab::after { content: ""; position: absolute; inset: 9px -9px -9px 9px; z-index: -1 } #faded img { opacity: .9 } #odd > :first-child { color: red }';
+    const t = await open(page('<div style="display:flex;flex-wrap:wrap;gap:30px">' + Object.entries(cards).map(([k, c]) => `<div class="c" id="${k}">${c}</div>`).join('') + '</div>', css));
+    equal(await t.run(`var out = {}, ids = ${JSON.stringify(Object.keys(cards))}, ps = ids.map((k) => mount('#' + k)); await until(() => ps.every((p) => p.renders > 1));
+      ps.forEach((p, i) => { var r = p.canvas.getBoundingClientRect(), c = p.canvas.parentNode; p.canvas.style.pointerEvents = 'auto'; out[ids[i]] = [[5, 5], [70, 78], [70, 95]].map(([x, y]) => { var e = document.elementFromPoint(r.x + x, r.y + y); return e === c ? 'card' : e.tagName; }).slice(0, ids[i] === 'menu' ? 3 : 1).concat(c.style.isolation).join(' ').trim(); });
+      ps.forEach((p) => p.destroy()); return [out, [...document.querySelectorAll('.c')].filter((c) => c.getAttribute('style')).length]`),
+    [{ badge: 'B', inner: 'B', tint: 'card isolate', grey: 'CANVAS', both: 'B', space: 'P isolate', slab: 'B', menu: 'B CANVAS U', faded: 'CANVAS', odd: 'B isolate' }, 0], 'what lies on top, and which card had to become a layer; styles left behind'); await t.close();
+  },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
     equal(await t.run(`var d = document.createElement('div'); d.style.width = '240px'; d.innerHTML = '<img style="width:100%;display:block">'; d.firstChild.src = picture;
