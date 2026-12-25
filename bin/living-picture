@@ -618,9 +618,10 @@ def run_step(args, lock=None, live=False):
     Swift helpers, sips). It holds the job's lock too: should this process be killed outright, the job stays taken until
     the tool has ended as well."""
     limit, start, told = 60 * step_minutes(), time.monotonic(), 60
+    env = dict(ENV, LIVING_PICTURE_WITHIN="new")  # what goes wrong is said once, by this command
     try:
         p = subprocess.Popen([tools_python()[0], PICTURE] + args, stdout=subprocess.PIPE,
-                             stderr=None if live else subprocess.PIPE, encoding="utf-8", errors="replace", env=ENV,
+                             stderr=None if live else subprocess.PIPE, encoding="utf-8", errors="replace", env=env,
                              start_new_session=True,
                              pass_fds=() if lock is None else (lock,))
     except OSError as e:
@@ -722,22 +723,37 @@ def add_to_section(text, heading, line):
 PENDING = "living-picture new 正在准备这个工作目录"
 NOTES_PENDING = """# 工作笔记：{stem}
 
-<!-- {mark}（{date}）。如果它停在这里没有完成：{then}。 -->
+<!-- {mark}（{date}{host}）。如果它停在这里没有完成：{then}。 -->
 
 ## 原图身份
 - 原图：{source}
 - sha256：{sha}
 """
 # What the placeholder tells a reader to do. The first says that the run which wrote it held the folder's lock (lock_job),
-# so once the lock is free that run is over. The second is what versions without the lock wrote, and what is still
-# written on a disk that has no locks: nobody can tell from outside whether such a run is alive.
-LOCKED_THEN = "再运行一次同样的命令即可，上次留下的会自动清理"
+# so once the lock is free that run is over, as far as this machine can tell: in a synced folder, and on some shares, a
+# lock is known only to the machine that took it. So the placeholder also names the machine (host), and only there is the
+# run over at once. The second is what versions without the lock wrote, and what is still written on a disk that has no
+# locks: nobody can tell from outside whether such a run is alive.
+LOCKED_THEN = "在同一台机器上再运行一次同样的命令即可，上次留下的会自动清理"
 BY_HAND_THEN = "确认没有别的运行在用这个目录，删掉本文件再运行一次"
 PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n" % PENDING)
-UNLOCKED_IDLE = 3600  # seconds without a change after which a placeholder of the second kind counts as abandoned
+UNLOCKED_IDLE = 3600  # seconds without a change after which any other placeholder counts as abandoned
 HIDDEN = ".living-picture-new-"
 MADE = ("look.jpg", "clean.png", "clean-review.jpg", RECT, RECT_REVIEW)  # beside notes.md and work/picture.png
 MOVING = "moving.json"  # in the hidden folder: what is being moved into the job, so that it can be taken back
+
+
+def host():
+    """This machine's name, or "" when it has none of its own. It goes into the placeholder and nowhere else: not into a
+    message, the JSON or the finished notes."""
+    name = re.sub(r"[^\w.-]+", "-", os.uname().nodename)
+    return "" if name.split(".")[0].lower() in ("", "localhost") else name
+
+
+def over_here(text):
+    """Whether the run that wrote this placeholder locked the folder on this machine: with the lock free, it is over."""
+    m = re.search(r"^<!-- %s（[^）\n]*，机器 ([^）\n]+)）。.*%s" % (PENDING, LOCKED_THEN), text, re.M)
+    return bool(m) and m.group(1) == host()
 
 
 def is_pending(text):
@@ -802,17 +818,34 @@ def idle(paths):
     return time.time() - last
 
 
+def as_noted(job, d):
+    """The files of the job that the run with the hidden folder d noted (MOVING) before it moved them in, and that are
+    still the same: known by their sha256, so a file changed or made again since then is not among them."""
+    files = last_json(read_text(os.path.join(d, MOVING))).get("files") or {}
+    return [n for n, digest in files.items() for p in [os.path.join(job, n)] if n in MADE + ("work/picture.png",) and
+            os.path.isfile(p) and not os.path.islink(p) and sha256(p) == digest]
+
+
+def not_from_new(job, folders):
+    """What stands where `new` and the steps after it write, but was not put there by the cut-off runs with these hidden
+    folders: someone has gone on with the job by hand. Other files of the person's are none of `new`'s business, nor is
+    what Finder leaves (.DS_Store)."""
+    noted, work = {n for d in folders for n in as_noted(job, d)}, os.path.join(job, "work")
+    there = [n for n in MADE if os.path.lexists(os.path.join(job, n))] + \
+        ["work/" + n for n in (sorted(os.listdir(work)) if os.path.isdir(work) else []) if not n.startswith(".")] + \
+        [n for n in on_grid(job) if not n.startswith("work/")]
+    return [n for n in there if n not in noted]
+
+
 def clear_hidden(job, folders, undo):
     """Remove these hidden folders of runs that are over. With undo the job was never finished: also take back the files
-    such a run had begun to move in, known by the sha256 it noted first, so a file changed since then stays. Nothing
-    that `new` did not make is removed; returns the names of folders that hold something else."""
+    such a run had begun to move in (as_noted). Nothing that `new` did not make is removed; returns the names of folders
+    that hold something else."""
     kept = []
     for d in folders:
         plan = last_json(read_text(os.path.join(d, MOVING))) if undo else {}
-        for name, digest in (plan.get("files") or {}).items():
-            p = os.path.join(job, name)
-            if name in MADE + ("work/picture.png",) and os.path.isfile(p) and sha256(p) == digest:
-                os.remove(p)
+        for name in as_noted(job, d) if undo else []:
+            os.remove(os.path.join(job, name))
         if plan.get("made_work"):
             try:
                 os.rmdir(os.path.join(job, "work"))
@@ -829,6 +862,14 @@ def clear_hidden(job, folders, undo):
         if os.path.isdir(d):
             kept.append(os.path.basename(d))
     return kept
+
+
+def sweep(job, folders):
+    """clear_hidden beside a finished job, where the folders only take up space: no reason to fail."""
+    try:
+        clear_hidden(job, folders, undo=False)
+    except OSError:
+        pass
 
 
 def clear_unfinished(job, text):
@@ -883,8 +924,9 @@ def job_state(job):
 def held_message(job, st, sha):
     if st["pending"]:
         return ("another `living-picture new` is preparing %s, or one stopped there before finishing (notes.md is still "
-                "its placeholder, for %s), and which of the two cannot be told here; if no run is working there, delete "
-                "that notes.md and run again" % (job, st["source"]))
+                "its placeholder, for %s), and which of the two cannot be told here (it was started on another "
+                "machine or by an older version, or this disk has no file locks); if no run is working there, on any "
+                "machine that shares the folder, move that notes.md away and run again" % (job, st["source"]))
     where = "%s already holds a job (%s)" % (job, ", ".join(st["held"]))
     if not st["sha256"]:
         return where + " whose picture cannot be confirmed: its notes.md has no sha256 line"
@@ -1248,13 +1290,26 @@ def cmd_new(argv):
     if lock == HELD:
         die("another `living-picture new` is working in %s right now%s. Nothing was changed. Wait until it has finished, or "
             "choose another --job." % (job, " (for %s)" % st["source"] if st and st["source"] else ""))
-    folders = hidden_folders(job)
-    if st and st["pending"] and lock is not None and not a.reprepare and (
-            LOCKED_THEN in st["text"] or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
-        warnings.append(clear_unfinished(job, st["text"]))
-        st = job_state(job)
-    elif folders and lock is not None and not (st and st["pending"]) and idle(folders) > UNLOCKED_IDLE:
-        clear_hidden(job, folders, undo=False)  # left when a finished job's --reprepare was cut off, or its last step
+    # Every refusal comes before the first change, so that "Nothing was changed" is true wherever it is said.
+    folders, cleared = hidden_folders(job), None
+    if st and st["pending"] and lock is not None and (
+            over_here(st["text"]) or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
+        own = not_from_new(job, folders)
+        if own:
+            die("a `new` was cut off in %s, and the job seems to have been gone on with by hand since: that run has no "
+                "record of %s. Nothing was changed. To keep that work, just go on with it (once the line of notes.md that "
+                "begins with \"<!-- %s\" is deleted, `new` takes it for a job like any other, --reprepare included). To "
+                "start afresh, move the named file%s away and run this again, or choose another --job."
+                % (job, ", ".join(own[:4]) + (" and %d more" % (len(own) - 4) if len(own) > 4 else ""),
+                   PENDING, "" if len(own) == 1 else "s"))
+        if a.reprepare:
+            die("the job in %s was never finished: run the same command without --reprepare" % job)
+        cleared = clear_unfinished(job, st["text"])
+        sys.stderr.write("living-picture new: %s\n" % cleared)  # at once: this run may yet fail, without its JSON
+        warnings.append(cleared)
+        st, folders = job_state(job), []
+    # Left when a finished job's --reprepare was cut off, or a run's very last step; cleared once this run goes through.
+    leftover = folders if folders and lock is not None and idle(folders) > UNLOCKED_IDLE else []
     if st and not a.reprepare:
         if st["pending"]:
             die(held_message(job, st, sha) + ". Nothing was changed.")
@@ -1266,8 +1321,6 @@ def cmd_new(argv):
             % (job, " and ".join(taken), "it" if len(taken) == 1 else "them"))
     if a.reprepare and not st:
         die("%s holds no job to re-prepare (no notes.md or work/picture.png); drop --reprepare to start one" % job)
-    if a.reprepare and st["pending"] and lock is not None and LOCKED_THEN in st["text"]:
-        die("the job in %s was never finished: run the same command without --reprepare" % job)
     if a.reprepare and (st["pending"] or st["sha256"] != sha):
         die(held_message(job, st, sha) + ". --reprepare only redoes the working copy of a job for this same picture.")
     for d in (os.path.join(HOME, "Library", "Mobile Documents"), os.path.join(HOME, "Library", "CloudStorage")):
@@ -1327,6 +1380,7 @@ def cmd_new(argv):
             move_in(tmp, job)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        sweep(job, leftover)
         aside_c, aside_r = [], []
         try:  # also a review sheet left from a deleted copy
             aside_c = set_aside(job, "clean") if a.keep_watermark else []
@@ -1390,7 +1444,7 @@ def cmd_new(argv):
 
     date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     claim = NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha,
-                                 then=BY_HAND_THEN if lock is None else LOCKED_THEN)
+                                 host="，机器 " + host() if host() else "", then=BY_HAND_THEN if lock is None else LOCKED_THEN)
     tmp, claimed = None, False
     try:
         # made only if it is not there, lock or no lock: on a disk without locks this alone decides between two runs, and
@@ -1400,7 +1454,8 @@ def cmd_new(argv):
         except FileExistsError:
             st = job_state(job)
             die((held_message(job, st, sha) if st else "another run claimed %s a moment ago" % job) +
-                ". Nothing was changed; choose another --job.")
+                (". Nothing was changed; choose another --job." if not cleared else
+                 ". Choose another --job. Before that, %s." % cleared))
         claimed = True
         tmp, prep, look, wm, rf, own = prepare_into(job, image, a.max, search=not a.keep_watermark,
                                                     rectify_max=None if a.as_is else max(RECTIFY_MAX, a.max or 0), lock=lock)
@@ -1436,6 +1491,7 @@ def cmd_new(argv):
                 pass
         raise
     shutil.rmtree(tmp, ignore_errors=True)
+    sweep(job, leftover)
     if wm["search"] == "failed":
         warnings.append("the watermark search failed, so the picture was prepared as received: %s" % wm["detail"])
     if rf["run"] == "failed":

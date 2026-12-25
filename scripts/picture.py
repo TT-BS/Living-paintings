@@ -19,7 +19,8 @@
 
 Run any command with --help. Needs Python 3.9+, numpy, scipy, Pillow.
 Each prints one JSON object. When it cannot do the job that object is {"error": "..."}, one line saying what is wrong
-and what to do, and the exit code is not 0. LIVING_PICTURE_DEBUG=1 shows the Python traceback instead.
+and what to do, and the exit code is not 0; with stdout redirected the line is on stderr too. LIVING_PICTURE_DEBUG=1
+shows the Python traceback instead.
 """
 import argparse
 import contextlib
@@ -37,7 +38,21 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False)
 
 
+def _tell(msg):
+    """The line on stderr as well when stdout goes somewhere else (> x.json), or a person at a terminal sees nothing.
+    Not when both are one stream (2>&1): whoever reads that wants the JSON alone. Nor in a step of `living-picture new`,
+    which says the line itself."""
+    try:
+        if not (sys.stdout.isatty() or os.environ.get("LIVING_PICTURE_WITHIN") or
+                os.path.samestat(os.fstat(sys.stdout.fileno()), os.fstat(sys.stderr.fileno()))):
+            sys.stderr.write((msg if msg.startswith("picture.py") else "picture.py: " + msg) + "\n")
+            sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):      # a stream that is closed, or no file at all
+        pass
+
+
 def _fail(msg, code=2):
+    _tell(msg)
     print(_j({"error": msg}))
     sys.exit(code)
 
@@ -60,21 +75,22 @@ class _Parser(errors.Parser):
         _fail(msg)
 
 
-def _at_least(low, kind=int, above=False):
-    """An argparse type: a number not below low (above low if `above`)."""
+def _at_least(low, kind=int):
+    """An argparse type: a number not below low. Where 0 has always meant "choose for me", low is 0."""
     def read(text):
         try:
             v = kind(text)
         except ValueError:
             raise argparse.ArgumentTypeError("%r is not a%s number" % (text, " whole" if kind is int else ""))
-        if not (v > low if above else v >= low):
-            raise argparse.ArgumentTypeError("%s: must be %s %g" % (text, "more than" if above else "at least", low))
+        if not v >= low:
+            raise argparse.ArgumentTypeError("%s: must be at least %g" % (text, low))
         return v
     return read
 
 
-def _given(option, text, like):
-    """The JSON given to an option, checked against an example of its shape: [[x, y], ...] and the like."""
+def _given(option, text, like, none=False):
+    """The JSON given to an option, checked against an example of its shape: [[x, y], ...] and the like, with at least as
+    many entries. none: an empty list will do as well."""
     def fits(v, e):
         if isinstance(e, list):
             return isinstance(v, list) and len(v) >= len(e) and all(fits(x, e[min(i, len(e) - 1)]) for i, x in enumerate(v))
@@ -83,7 +99,7 @@ def _given(option, text, like):
         v = json.loads(text)
     except ValueError:
         v = None
-    if not v or not fits(v, like):
+    if not (none and v == []) and not (v and fits(v, like)):
         raise ValueError("%s must be JSON like %s, not %s" % (option, _j(like), text))
     return v
 
@@ -128,9 +144,20 @@ def _whole(*paths):
                 os.remove(t)
 
 
+def _spare(a, *outs):
+    """The pictures a command reads stay as they are, whatever name its result is given; and two results are two files."""
+    for p in outs:
+        if os.path.exists(p) and any(os.path.samefile(p, i) for i in _inputs(a)):
+            raise ValueError("the result would be written over the picture itself (%s): choose another --out" % p)
+    if len(set(map(os.path.realpath, outs))) < len(outs):
+        raise ValueError("--out and --review are both %s: give each a name of its own" % outs[0])
+
+
 def cmd_prepare(a):
     from PIL import Image
     from lp import imgops as io
+    dst = os.path.join(a.out, "picture.png")
+    _spare(a, dst)
     rgb, s = io.load_u8(a.source, a.max)
     if a.crop:
         x0, y0, x1, y1 = [int(round(v * s)) for v in a.crop]
@@ -139,7 +166,6 @@ def cmd_prepare(a):
         if not rgb.size:
             raise ValueError("--crop %g %g %g %g holds nothing of the picture, which is %dx%d px (left top right bottom)"
                              % (tuple(a.crop) + (round(W / s), round(H / s))))
-    dst = os.path.join(a.out, "picture.png")
     with _whole(dst) as (tmp,):
         io.save_image(Image.fromarray(rgb), tmp)   # the decoded levels themselves, without a trip through floats
     print(_j({"picture": dst, "size": [rgb.shape[1], rgb.shape[0]], "scale_from_source": s}))
@@ -148,6 +174,8 @@ def cmd_prepare(a):
 def cmd_look(a):
     from PIL import Image, ImageDraw
     from lp import imgops as io
+    out = a.out or (os.path.splitext(a.image)[0] + "-look.jpg")
+    _spare(a, out)
     rgb, _ = io.load_rgb(a.image)
     H, W = rgb.shape[:2]
     x0, y0, x1, y1 = (0, 0, W, H) if not a.box else [int(v) for v in a.box]
@@ -190,7 +218,7 @@ def cmd_look(a):
             io.label(d, (im.size[0] - fs * 3 - 2, Y + 2), str(y), size=fs)
     if a.points:
         d = ImageDraw.Draw(im)
-        pts = _given("--points", a.points, [[120, 80]])
+        pts = _given("--points", a.points, [[120, 80]], none=True)
         for i, p in enumerate(pts):
             X, Y = (p[0] - x0) * k, (p[1] - y0) * k
             d.ellipse([X - 5, Y - 5, X + 5, Y + 5], outline=(255, 0, 255), width=2)
@@ -198,10 +226,9 @@ def cmd_look(a):
             io.label(d, (X + 7, Y - 7), str(i), size=12, bg=(255, 0, 255))
     if a.poly:
         d = ImageDraw.Draw(im)
-        for poly in _given("--poly", a.poly, [[[10, 10], [90, 10], [50, 80]]]):
+        for poly in _given("--poly", a.poly, [[[10, 10], [90, 80]]], none=True):      # two points: a line
             q = [((p[0] - x0) * k, (p[1] - y0) * k) for p in poly]
             d.line(q + q[:1], fill=(255, 0, 255), width=2)
-    out = a.out or (os.path.splitext(a.image)[0] + "-look.jpg")
     with _whole(out) as (tmp,):
         if out.lower().endswith(".png"):
             im.save(tmp, "PNG")
@@ -218,7 +245,6 @@ def cmd_cut(a):
     why = errors.picture_problem(picture)
     if why:
         _fail('the plan\'s "image": %s' % why)
-    a.image = picture                     # for _explain, should it not decode
     if a.out:
         plan["out"] = a.out
     man = layers.build(plan, os.path.dirname(os.path.abspath(a.plan)), log=lambda m: sys.stderr.write(m + "\n"))
@@ -240,6 +266,7 @@ def cmd_diff(a):
     import numpy as np
     from PIL import Image
     from lp import imgops as io
+    _spare(a, *([a.out] if a.out else []))
     A, _ = io.load_image(a.a)
     B, _ = io.load_image(a.b)
     resampled = A.shape[:2] != B.shape[:2]
@@ -267,6 +294,7 @@ def cmd_diff(a):
 
 def cmd_sheet(a):
     from lp import sheets
+    _spare(a, a.out)
     if a.rhythm:
         print(_j(sheets.rhythm(a.frames, a.out, box=a.box)))
         return
@@ -309,6 +337,7 @@ def cmd_vision(a):
                               langs=a.langs.split(",") if a.langs else None, plan_dir=a.plan_dir, force=a.force,
                               log=lambda m: sys.stderr.write(m + "\n"))))
     except apple.Unavailable as e:      # not a Mac, no Swift compiler, no writable cache: say so, the rest still works
+        _tell(str(e))
         print(_j({"error": str(e), "available": False}))
         sys.exit(3)
     except RuntimeError as e:           # an --out in use, or what the helper said
@@ -323,6 +352,7 @@ def cmd_dewatermark(a):
     elif os.path.splitext(out)[1].lower() != ".png":
         out = os.path.splitext(out)[0] + ".png"          # the restored picture stays lossless
     review = a.review or os.path.splitext(out)[0] + "-review.jpg"
+    _spare(a, out, review)
     with _whole(out, review) as (t_out, t_review):
         rep = watermark.run(a.image, t_out, review=t_review, pill=a.pill, line=a.line, mode=a.mode)
     if rep.get("found"):
@@ -340,6 +370,7 @@ def cmd_rectify(a):
     elif os.path.splitext(out)[1].lower() != ".png":
         out = os.path.splitext(out)[0] + ".png"          # the corrected picture stays lossless
     review = a.review or os.path.splitext(out)[0] + "-review.jpg"
+    _spare(a, out, review)
     with _whole(out, review) as (t_out, t_review):
         code, rep = photo.rectify(a.photo, t_out, review=t_review, corners=a.corners, frame=a.frame, lens=a.lens,
                                   light=a.light, color=a.color, max_side=a.max)
@@ -355,19 +386,12 @@ def _inputs(a):
         list(getattr(a, "frames", None) or [])
 
 
-def _explain(e, a):
-    """An exception from a command as one line: naming the picture when one could not be decoded, and the place in the
-    code when it is not a refusal but a fault."""
-    if isinstance(e, (OSError, ValueError)) and not getattr(e, "errno", None):
-        from PIL import Image
-        for p in _inputs(a):
-            if p in str(e):
-                return errors.read_error(p, e)
-            try:
-                with Image.open(p) as im:
-                    im.load()
-            except Exception as why:
-                return errors.read_error(p, why if isinstance(e, Image.UnidentifiedImageError) else e)
+def _explain(e):
+    """An exception from a command as one line: naming the picture when one could not be decoded (lp/imgops.py marks
+    that), and the place in the code when it is not a refusal but a fault."""
+    broken = (OSError, ValueError, MemoryError, SyntaxError, EOFError)        # what Pillow raises for a broken file
+    if getattr(e, "undecoded", None) and isinstance(e, broken) and not getattr(e, "errno", None):
+        return errors.read_error(e.undecoded, e)
     said = errors.plain(e)
     tb, at, own = e.__traceback__, None, False
     while tb:
@@ -395,12 +419,12 @@ def main():
     p = sub.add_parser("look", help="view with a labelled pixel grid")
     p.add_argument("image")
     p.add_argument("--box", type=float, nargs=4, metavar=("X0", "Y0", "X1", "Y1"), help="zoom into this region")
-    p.add_argument("--grid", type=_at_least(1), help="grid spacing in picture px (auto if omitted)")
-    p.add_argument("--scale", type=_at_least(0, float, above=True), help="zoom factor (auto if omitted)")
+    p.add_argument("--grid", type=_at_least(0), help="grid spacing in picture px (auto if omitted or 0)")
+    p.add_argument("--scale", type=_at_least(0, float), help="zoom factor (auto if omitted or 0)")
     p.add_argument("--max", type=_at_least(1), default=1500, help="longer side of the output")
     p.add_argument("--plain", action="store_true", help="no grid")
     p.add_argument("--points", help="JSON [[x,y],...] to mark, to verify coordinates")
-    p.add_argument("--poly", help="JSON [[[x,y],...],...] outlines to draw, to verify a selection")
+    p.add_argument("--poly", help="JSON [[[x,y],...],...] outlines (or lines of two points) to draw, to verify a selection")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_look)
 
@@ -435,7 +459,7 @@ def main():
     p.add_argument("--no-labels", action="store_true")
     p.add_argument("--motion", action="store_true", help="append a map of where and how much things moved")
     p.add_argument("--box", type=float, nargs=4, help="crop every frame to this region first")
-    p.add_argument("--zoom", type=_at_least(0, float, above=True), default=1.0, help="enlarge each (cropped) frame by this factor, for small regions")
+    p.add_argument("--zoom", type=_at_least(0, float), default=1.0, help="enlarge each (cropped) frame by this factor, for small regions")
     p.add_argument("--order", action="store_true",
                    help="show, for each step between frames, where the picture changed (to read the order things are reached in)")
     p.add_argument("--rhythm", action="store_true",
@@ -471,7 +495,7 @@ def main():
     p.add_argument("--grounds", default="#3fa0a0,#f0ede8,#2b2b2f", help="comma-separated hex colours")
     p.add_argument("--pieces", action="store_true", help="each connected piece alone on each ground (for released marks)")
     p.add_argument("--box", type=float, nargs=4, metavar=("X0", "Y0", "X1", "Y1"))
-    p.add_argument("--zoom", type=_at_least(0, float, above=True))
+    p.add_argument("--zoom", type=_at_least(0, float))
     p.add_argument("--out")
     p.set_defaults(fn=cmd_inspect)
 
@@ -545,7 +569,7 @@ def main():
     except Exception as e:
         if os.environ.get("LIVING_PICTURE_DEBUG"):
             raise
-        _fail(_explain(e, a))
+        _fail(_explain(e))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from unittest import mock
 
 import numpy as np
@@ -751,6 +753,13 @@ SLOW = """#!/bin/sh
 if [ "$2" = rectify ] && [ -e "$HOLD" ]; then : > "$HOLD.busy"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi
 exec "$REAL_PYTHON" "$@"
 """
+# The command as another machine runs it that shares the folder, where a lock is known only to the machine that took it.
+ELSEWHERE = """import fcntl, os, runpy, sys, types
+fcntl.flock = lambda *a: None
+os.uname = lambda: types.SimpleNamespace(nodename="other-mac.local")
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 OLD_CLAIM = """# 工作笔记：p
 
 <!-- living-picture new 正在准备这个工作目录（2026-01-01 10:00）。如果它停在这里没有完成：确认没有别的运行在用这个目录，删掉本文件再运行一次。 -->
@@ -844,6 +853,25 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((code, "cut off" in said["warnings"][0]), (0, True))
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "mine.txt", "notes.md", "work"])
 
+    def test_a_run_on_another_machine_is_not_cleared_away(self):
+        there = [sys.executable, "-c", ELSEWHERE] + self.new("--as-is")[1:]
+        p = self.held_new()
+        before = self.everything()
+        code, said, _ = self.run_(there)
+        self.assertEqual((code, "another machine" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+        os.remove(self.hold)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, "error" in json.loads(out)), (0, False))
+        with open(os.path.join(self.job, "notes.md"), encoding="utf-8") as f:
+            self.assertNotIn("机器", f.read())                 # the machine's name went with the placeholder
+        shutil.rmtree(self.job)
+        self.killed_new()                                     # one that is over: cleared there after an hour, not before
+        self.assertEqual(self.run_(there)[0], 2)
+        for path in list(self.everything()) + [self.job]:
+            os.utime(path, (time.time() - 7200,) * 2)
+        self.assertEqual(self.run_(there)[0], 0)
+
     def test_an_old_claim_is_respected_until_it_is_idle(self):
         hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
         os.makedirs(os.path.join(hidden, "work"))
@@ -860,13 +888,27 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes-unfinished.md", "notes.md", "work"])
 
-    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+    def killed_new(self):
+        """The job as a `new` leaves it that is killed outright while rectify runs."""
         p = self.held_new()
         p.kill()
         p.wait()
         os.remove(self.hold)
         while not self.free():
             time.sleep(0.05)
+
+    def everything(self):
+        """{path: content} of the job folder; None for a folder."""
+        out = {}
+        for base, dirs, files in os.walk(self.job):
+            out.update((os.path.join(base, n), None) for n in dirs)
+            for n in files:
+                with open(os.path.join(base, n), "rb") as f:
+                    out[os.path.join(base, n)] = f.read()
+        return out
+
+    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+        self.killed_new()
         hidden = next(n for n in os.listdir(self.job) if n.startswith(".living-picture-new-"))
         sha = "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2"          # of b"foobar"
         with open(os.path.join(self.job, hidden, "moving.json"), "w") as f:
@@ -874,9 +916,43 @@ class CommandLine(unittest.TestCase):
         for n, text in (("look.jpg", "foobar"), ("clean.png", "changed since")):
             with open(os.path.join(self.job, n), "w") as f:
                 f.write(text)
+        before = self.everything()
         code, said, _ = self.run_(self.new("--as-is"))
-        self.assertEqual((code, "already has clean.png" in said["error"]), (2, True))
-        self.assertEqual(os.listdir(self.job), ["clean.png"])
+        self.assertEqual((code, "no record of clean.png. Nothing was changed" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+        os.rename(os.path.join(self.job, "clean.png"), os.path.join(self.d, "clean.png"))
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes.md", "work"])
+
+    def test_a_job_gone_on_with_by_hand_is_left_alone(self):
+        self.killed_new()
+        notes, tool = os.path.join(self.job, "notes.md"), os.path.join(ROOT, "scripts", "picture.py")
+        prepare = [sys.executable, tool, "prepare", self.pic, "--out", os.path.join(self.job, "work")]
+        self.assertEqual(self.run_(prepare)[0], 0)
+        with open(notes, "a", encoding="utf-8") as f:
+            f.write("my reading of the picture\n")
+        before = self.everything()
+        for more in ([], ["--reprepare"]):
+            code, said, _ = self.run_(self.new("--as-is", *more))
+            self.assertEqual((code, "no record of work/picture.png. Nothing was changed" in said["error"]), (2, True))
+            self.assertEqual(self.everything(), before)
+        with open(notes, encoding="utf-8") as f:           # the way to keep it that the message gives
+            text = [ln for ln in f if not ln.startswith("<!-- living-picture new")]
+        with open(notes, "w", encoding="utf-8") as f:
+            f.writelines(text)
+        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        with open(notes, encoding="utf-8") as f:
+            self.assertIn("my reading of the picture\n", f.read())
+
+    def test_a_refusal_leaves_the_leftovers_of_a_finished_job_too(self):
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
+        os.mkdir(hidden)
+        os.utime(hidden, (time.time() - 7200,) * 2)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "Nothing was changed" in said["error"], os.path.isdir(hidden)), (2, True, True))
+        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        self.assertFalse(os.path.isdir(hidden))
 
     def test_a_tool_that_hangs_is_ended_and_named(self):
         open(self.hold, "w").close()
@@ -938,6 +1014,73 @@ class CommandLine(unittest.TestCase):
             self.assertIn(word, o["error"])
             self.assertFalse(os.path.exists(out))
 
+    def test_look_takes_a_line_and_nothing_to_mark(self):
+        tool, out = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")], os.path.join(self.d, "o.png")
+
+        def look(*args):
+            code, said, _ = self.run_(tool + ["look", self.pic, "--out", out, *args])
+            self.assertEqual((code, said.get("grid_every")), (0, 5), args)
+            with Image.open(out) as im:
+                return np.asarray(im).astype(int)
+        plain = look()
+        for args in (["--points", "[]"], ["--poly", "[]"], ["--grid", "0"], ["--scale", "0"]):
+            self.assertTrue((look(*args) == plain).all(), args)
+        self.assertEqual((look("--poly", "[[[4,4],[28,20]]]")[48, 64] - [255, 0, 255]).tolist(), [0, 0, 0])
+        self.assertEqual(self.run_(tool + ["sheet", self.pic, "--out", out, "--zoom", "0"])[0], 0)
+        self.assertEqual(self.run_(tool + ["palette", self.pic, "--poly", "[[4,4],[28,20]]"])[0], 2)
+
+    def test_the_picture_that_is_read_is_never_written_over(self):
+        tool = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")]
+        own, link = os.path.join(self.d, "picture.png"), os.path.join(self.d, "link.png")
+        shutil.copyfile(self.pic, own)
+        os.symlink(own, link)
+        with open(own, "rb") as f:
+            before = f.read()
+        for args in (["prepare", own, "--out", self.d, "--max", "8"], ["prepare", link, "--out", self.d],
+                     ["look", own, "--out", own], ["rectify", own, "--out", own], ["dewatermark", own, "--out", own],
+                     ["sheet", self.pic, own, "--out", own], ["diff", self.pic, own, "--out", own], ["rectify", self.pic, "--out", link, "--review", own]):
+            code, said, _ = self.run_(tool + args)
+            self.assertEqual((code, "written over" in said["error"] or "of its own" in said["error"]), (2, True), args)
+            with open(own, "rb") as f:
+                self.assertEqual(f.read(), before)
+
+    def test_a_redirected_error_is_still_seen_once(self):
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "picture.py"), "look", self.pic, "--grod", "5"]
+        code, said, err = self.run_(cmd)
+        self.assertEqual((code, err), (2, said["error"] + "\n"))
+        merged = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=self.env).stdout
+        self.assertEqual(json.loads(merged), said)
+
+    def test_only_a_picture_that_did_not_decode_is_called_damaged(self):
+        import picture
+        heic, cut = os.path.join(self.d, "photo.heic"), os.path.join(self.d, "cut.png")
+        with open(heic, "wb") as f:
+            f.write(b"\0\0\0\x18ftypheic" + bytes(100))
+        with open(self.pic, "rb") as f, open(cut, "wb") as g:
+            g.write(f.read()[:900])
+        with open(os.path.join(self.d, "plan.json"), "w") as f:
+            json.dump({"image": self.pic, "layers": [{"id": "a", "parts": [{"mode": "mask", "image": "cut.png"}]}]}, f)
+        sound = Image.open(self.pic).convert("RGB")
+        out = os.path.join(self.d, "o.png")
+
+        def said(*args):
+            o = StringIO()
+            with mock.patch.object(sys, "argv", ["picture.py"] + list(args)), self.assertRaises(SystemExit) as end, \
+                    mock.patch.object(io, "_via_imageio", lambda path, why: sound), redirect_stdout(o), \
+                    redirect_stderr(StringIO()):
+                picture.main()
+            self.assertEqual(end.exception.code, 2)
+            return json.loads(o.getvalue())["error"]
+        # a photo that only ImageIO reads (a Mac's), and an option that is wrong
+        self.assertTrue(said("rectify", heic, "--corners", "1,2;3,4", "--out", out).startswith("--corners"))
+        self.assertTrue(said("look", heic, "--box", "90", "90", "99", "99", "--out", out).startswith("--box"))
+        self.assertIn("not in a format", said("sheet", self.pic, heic, "--out", out))
+        for args in (["look", cut], ["sheet", self.pic, cut], ["diff", self.pic, cut],
+                     ["cut", os.path.join(self.d, "plan.json")]):
+            what = said(*args, "--out", out)
+            self.assertIn("cannot read %s (" % cut, what)
+            self.assertIn("damaged", what)
+
     def test_a_write_that_fails_leaves_the_old_file(self):
         import picture
         path = os.path.join(self.d, "keep.png")
@@ -958,7 +1101,7 @@ class CommandLine(unittest.TestCase):
         open(page, "w").close()
         out = os.path.join(self.d, "frames")
         for args, word in ((["--tmies", "0"], "--times"), (["--width", "abc"], "--width"), (["--times"], "needs a value"),
-                           (["--pointer", "orbti:1-3"], "--pointer"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
+                           (["--pointer", "orbti:1-3"], "--pointer"), (["--fps", "29.97"], "use 30"), (["--video", "-1"], "--video"), (["--chrome", "/nope"], "/nope")):
             code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", out] + args)
             self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
             self.assertIn(word, o["error"])
