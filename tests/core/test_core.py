@@ -551,6 +551,25 @@ class CommandLine(unittest.TestCase):
             self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(out)), (2, 1, False), args)
             self.assertIn(word, o["error"])
 
+    def test_capture_says_why_the_browser_ended(self):
+        page, browser = os.path.join(self.d, "p.html"), os.path.join(self.d, "browser")
+        open(page, "w").close()
+        noise = "[1:2:0101/1.2:ERROR:dbus/bus.cc:405] Failed to connect to the bus\n"
+        for said, want, no in (
+                ("[7:7:0101/1.2:ERROR:zygote_host_impl_linux.cc:117] Running as root without --no-sandbox is not supported.\n" + noise,
+                 ("Running as root", "ordinary user", '--no-sandbox "$@"'), "zygote"),
+                (noise + "[7:7:0101/1.2:FATAL:x.cc:1] The disk said no.\n#0 0x55 base::Trace()\n", ("The disk said no",), "Trace"),
+                ("chrome: error while loading shared libraries: libnss3.so\n" + noise, ("libnss3.so",), "dbus"),
+                ("", ("code 1",), "undefined")):
+            with open(browser, "w") as f:
+                f.write("#!/bin/sh\ncat >&2 <<'END'\n%sEND\nexit 1\n" % said)
+            os.chmod(browser, 0o755)
+            code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", self.d, "--chrome", browser])
+            self.assertEqual((code, len(err.strip().splitlines())), (1, 1))
+            for word in want:
+                self.assertIn(word, o["error"])
+            self.assertNotIn(no, o["error"])
+
     def test_the_installer_says_what_it_did_not_do(self):
         sh = ["bash", os.path.join(ROOT, "scripts", "install.sh")]
         env = dict(self.env, CDPATH=".:/tmp", CLAUDE_CONFIG_DIR=os.path.join(self.d, ".claude"), CODEX_HOME=os.path.join(self.d, ".codex"))

@@ -245,15 +245,23 @@ for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.
 
 const wsUrl = await new Promise((ok, fail) => {
   let buf = '';
-  const last = () => { const l = buf.trim().split('\n').pop().trim().slice(0, 300); return l ? ': ' + l : ''; };
-  const timer = setTimeout(() => fail(new Error('the browser did not start within 20 s' + last() + '; close other programs and try again (' + chrome + ')')), 20000);
+  // Why, in the browser's words: the one line that names a cause, not the stack or the D-Bus complaints printed after it.
+  const reason = () => {
+    const lines = buf.split('\n').map((l) => l.trim()).filter((l) => l && !/dbus\/|^#\d|^r\d+:|^\[end of stack/.test(l));
+    const refusal = lines.find((l) => /without --no-sandbox|No usable sandbox/.test(l));
+    const l = (refusal || lines.find((l) => /:FATAL:|^Received signal/.test(l)) || lines.pop() || '').replace(/^\[[^\]]*\]\s*/, '').slice(0, 300);
+    if (!refusal) return l ? ': ' + l : '';
+    return ': ' + l + ' Run this as an ordinary user, with Chrome installed from its own package; or, where it only opens pages you trust (a container, CI), '
+      + 'give --chrome or CHROME_PATH a script of two lines, #!/bin/sh and: exec "' + chrome + '" --no-sandbox "$@"';
+  };
+  const timer = setTimeout(() => fail(new Error('the browser did not start within 20 s' + reason() + '; close other programs and try again (' + chrome + ')')), 20000);
   child.stderr.on('data', (d) => {
     buf += d.toString();
     const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
     if (m) { clearTimeout(timer); ok(m[1]); }
   });
   child.on('error', (e) => fail(new Error('cannot run the browser ' + chrome + ' (' + e.code + '): --chrome or CHROME_PATH must name the program itself')));
-  child.on('exit', (c, sig) => setTimeout(() => fail(new Error('the browser ' + chrome + ' ended at once (' + (sig || 'code ' + c) + ')' + last())), 100));
+  child.on('exit', (c, sig) => setTimeout(() => fail(new Error('the browser ' + chrome + ' ended at once (' + (sig || 'code ' + c) + ')' + reason())), 100));
 }).catch((e) => { cleanup(); giveUp(String(e.message || e), 1); });
 
 const port = new URL(wsUrl).port;
