@@ -245,6 +245,19 @@ class Selection(unittest.TestCase):
         a = segment.soften(paint * truth[..., None] + ground * (1 - truth[..., None]), truth > 0.5, 1.0)
         self.assertEqual(float(a[ndi.distance_transform_edt(truth <= 0.5) > 3].max()), 0.0)
 
+    def test_a_shrunk_selection_keeps_the_plain_feather(self):
+        """`grow: -N` on a wash: following the fade out again would give back part of what was taken off."""
+        y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+        cover = ndi.gaussian_filter(np.clip(40.5 - np.hypot(x - 80, y - 60), 0, 1), 5.0)[..., None]
+        img = np.float32((0.24, 0.2, 0.18)) * cover + np.float32((0.92, 0.9, 0.86)) * (1 - cover)
+        spec = {"parts": [{"mode": "wand", "wand": [[80, 60]], "tol": 0.3}]}
+        whole = layers.layer_alpha(img, spec, 1.0)
+        less = layers.layer_alpha(img, dict(spec, grow=-4), 1.0)
+        hard = io.erode(whole > 0.5, 4)
+        np.testing.assert_array_equal(less, segment.soften(img, hard, 1.0, fade=False))
+        self.assertEqual(float(less[~io.dilate(hard, 3)].max()), 0.0)
+        self.assertGreater(float(whole[~io.dilate(whole > 0.5, 3)].max()), 0.1)     # unshrunk, the fade is followed
+
 
 class Watermark(unittest.TestCase):
     def test_median_on_tiles_equals_the_plain_filter(self):

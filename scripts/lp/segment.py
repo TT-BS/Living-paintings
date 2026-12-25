@@ -305,11 +305,12 @@ def key_color(rgb, region, like, unlike=None, tol=0.10, soft=0.08, cap=None):
     return a
 
 
-def soften(rgb, mask, feather=1.0, radius=None):
+def soften(rgb, mask, feather=1.0, radius=None, fade=True):
     """Hard mask -> soft alpha that follows the picture's own edges.
 
     A guided filter lets the alpha fall off along real edges (so brush hairs
     and deckled watercolour edges keep their shape) instead of a uniform blur.
+    With `fade`, an edge that fades out farther than that is followed to its end.
     """
     m = mask.astype(np.float32)
     if feather <= 0:
@@ -328,7 +329,8 @@ def soften(rgb, mask, feather=1.0, radius=None):
     core = io.erode(mask, r + 1)
     a = np.where(grow, a, 0.0)
     a = np.where(core, 1.0, a)
-    return _fading_edge(rgb, mask, a.astype(np.float32), r)
+    a = a.astype(np.float32)
+    return _fading_edge(rgb, mask, a, r) if fade else a
 
 
 def _fading_edge(rgb, mask, a, r):

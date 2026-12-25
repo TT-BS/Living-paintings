@@ -17,7 +17,7 @@ from . import imgops as io
 from . import inpaint, segment
 
 
-CUT_VERSION = 19     # a feather follows a fading edge stretch by stretch, and not a ring, a shadow or a graded ground
+CUT_VERSION = 20     # a feather follows a fading edge stretch by stretch; a shrunk selection keeps the plain feather
 _CONTEXT = {"plan_dir": None}     # set by build(), so mask parts resolve their image beside the plan
 
 
@@ -182,7 +182,8 @@ def layer_alpha(rgb, spec, s):
     if grow:
         hard = a > 0.5
         hard = io.dilate(hard, grow * s) if grow > 0 else io.erode(hard, -grow * s)
-        a = segment.soften(rgb, hard, feather * s) if feather > 0 else hard.astype(np.float32)
+        # A selection shrunk by hand stays shrunk: following a fade out again would undo part of it.
+        a = segment.soften(rgb, hard, feather * s, fade=grow > 0) if feather > 0 else hard.astype(np.float32)
     min_area = spec.get("min_area", 24)
     if min_area:
         from scipy import ndimage as ndi
