@@ -680,6 +680,13 @@ SLOW = """#!/bin/sh
 if [ "$2" = rectify ] && [ -e "$HOLD" ]; then : > "$HOLD.busy"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi
 exec "$REAL_PYTHON" "$@"
 """
+# The command as another machine runs it that shares the folder, where a lock is known only to the machine that took it.
+ELSEWHERE = """import fcntl, os, runpy, sys, types
+fcntl.flock = lambda *a: None
+os.uname = lambda: types.SimpleNamespace(nodename="other-mac.local")
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 OLD_CLAIM = """# 工作笔记：p
 
 <!-- living-picture new 正在准备这个工作目录（2026-01-01 10:00）。如果它停在这里没有完成：确认没有别的运行在用这个目录，删掉本文件再运行一次。 -->
@@ -772,6 +779,25 @@ class CommandLine(unittest.TestCase):
         code, said, _ = self.run_(self.new("--as-is"))
         self.assertEqual((code, "cut off" in said["warnings"][0]), (0, True))
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "mine.txt", "notes.md", "work"])
+
+    def test_a_run_on_another_machine_is_not_cleared_away(self):
+        there = [sys.executable, "-c", ELSEWHERE] + self.new("--as-is")[1:]
+        p = self.held_new()
+        before = self.everything()
+        code, said, _ = self.run_(there)
+        self.assertEqual((code, "another machine" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+        os.remove(self.hold)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, "error" in json.loads(out)), (0, False))
+        with open(os.path.join(self.job, "notes.md"), encoding="utf-8") as f:
+            self.assertNotIn("机器", f.read())                 # the machine's name went with the placeholder
+        shutil.rmtree(self.job)
+        self.killed_new()                                     # one that is over: cleared there after an hour, not before
+        self.assertEqual(self.run_(there)[0], 2)
+        for path in list(self.everything()) + [self.job]:
+            os.utime(path, (time.time() - 7200,) * 2)
+        self.assertEqual(self.run_(there)[0], 0)
 
     def test_an_old_claim_is_respected_until_it_is_idle(self):
         hidden = os.path.join(self.job, ".living-picture-new-abcd1234")

@@ -722,22 +722,37 @@ def add_to_section(text, heading, line):
 PENDING = "living-picture new 正在准备这个工作目录"
 NOTES_PENDING = """# 工作笔记：{stem}
 
-<!-- {mark}（{date}）。如果它停在这里没有完成：{then}。 -->
+<!-- {mark}（{date}{host}）。如果它停在这里没有完成：{then}。 -->
 
 ## 原图身份
 - 原图：{source}
 - sha256：{sha}
 """
 # What the placeholder tells a reader to do. The first says that the run which wrote it held the folder's lock (lock_job),
-# so once the lock is free that run is over. The second is what versions without the lock wrote, and what is still
-# written on a disk that has no locks: nobody can tell from outside whether such a run is alive.
-LOCKED_THEN = "再运行一次同样的命令即可，上次留下的会自动清理"
+# so once the lock is free that run is over, as far as this machine can tell: in a synced folder, and on some shares, a
+# lock is known only to the machine that took it. So the placeholder also names the machine (host), and only there is the
+# run over at once. The second is what versions without the lock wrote, and what is still written on a disk that has no
+# locks: nobody can tell from outside whether such a run is alive.
+LOCKED_THEN = "在同一台机器上再运行一次同样的命令即可，上次留下的会自动清理"
 BY_HAND_THEN = "确认没有别的运行在用这个目录，删掉本文件再运行一次"
 PLACEHOLDER = re.compile(r"# 工作笔记：.*\n\n<!-- %s（.*。 -->\n\n## 原图身份\n- 原图：.*\n- sha256：[0-9a-f]{64}\n" % PENDING)
-UNLOCKED_IDLE = 3600  # seconds without a change after which a placeholder of the second kind counts as abandoned
+UNLOCKED_IDLE = 3600  # seconds without a change after which any other placeholder counts as abandoned
 HIDDEN = ".living-picture-new-"
 MADE = ("look.jpg", "clean.png", "clean-review.jpg", RECT, RECT_REVIEW)  # beside notes.md and work/picture.png
 MOVING = "moving.json"  # in the hidden folder: what is being moved into the job, so that it can be taken back
+
+
+def host():
+    """This machine's name, or "" when it has none of its own. It goes into the placeholder and nowhere else: not into a
+    message, the JSON or the finished notes."""
+    name = re.sub(r"[^\w.-]+", "-", os.uname().nodename)
+    return "" if name.split(".")[0].lower() in ("", "localhost") else name
+
+
+def over_here(text):
+    """Whether the run that wrote this placeholder locked the folder on this machine: with the lock free, it is over."""
+    m = re.search(r"^<!-- %s（[^）\n]*，机器 ([^）\n]+)）。.*%s" % (PENDING, LOCKED_THEN), text, re.M)
+    return bool(m) and m.group(1) == host()
 
 
 def is_pending(text):
@@ -908,8 +923,9 @@ def job_state(job):
 def held_message(job, st, sha):
     if st["pending"]:
         return ("another `living-picture new` is preparing %s, or one stopped there before finishing (notes.md is still "
-                "its placeholder, for %s), and which of the two cannot be told here; if no run is working there, delete "
-                "that notes.md and run again" % (job, st["source"]))
+                "its placeholder, for %s), and which of the two cannot be told here (it was started on another "
+                "machine or by an older version, or this disk has no file locks); if no run is working there, on any "
+                "machine that shares the folder, move that notes.md away and run again" % (job, st["source"]))
     where = "%s already holds a job (%s)" % (job, ", ".join(st["held"]))
     if not st["sha256"]:
         return where + " whose picture cannot be confirmed: its notes.md has no sha256 line"
@@ -1276,7 +1292,7 @@ def cmd_new(argv):
     # Every refusal comes before the first change, so that "Nothing was changed" is true wherever it is said.
     folders, cleared = hidden_folders(job), None
     if st and st["pending"] and lock is not None and (
-            LOCKED_THEN in st["text"] or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
+            over_here(st["text"]) or idle([os.path.join(job, "notes.md")] + folders) > UNLOCKED_IDLE):
         own = not_from_new(job, folders)
         if own:
             die("a `new` was cut off in %s, and the job seems to have been gone on with by hand since: that run has no "
@@ -1427,7 +1443,7 @@ def cmd_new(argv):
 
     date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     claim = NOTES_PENDING.format(stem=stem, mark=PENDING, date=date, source=image, sha=sha,
-                                 then=BY_HAND_THEN if lock is None else LOCKED_THEN)
+                                 host="，机器 " + host() if host() else "", then=BY_HAND_THEN if lock is None else LOCKED_THEN)
     tmp, claimed = None, False
     try:
         # made only if it is not there, lock or no lock: on a disk without locks this alone decides between two runs, and
