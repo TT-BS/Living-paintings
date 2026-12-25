@@ -153,6 +153,15 @@ const tests = {
       for (var i = 0; i < 5; i++) { var p = mount(slot); await p.ready; var g = p.canvas.getContext('webgl'); LivingPicture.unmount(slot); if (!g.isContextLost()) held += 100; }
       await wait(100); return [lost, k.playing, held - h, LivingPicture.instances.length, slot.outerHTML.replace(' style=""', '') === was]`), [0, true, 0, 1, true], 'neighbour, listeners (and 100 for each context kept), instances, markup'); await t.close();
   },
+  'an image the player made itself stays after unmounting, and the next picture there does not show it': async () => {
+    const t = await open(page('<div id="a" style="width:240px"></div><div style="width:240px"><canvas id="b" style="width:100%"></canvas><canvas id="c" style="width:100%"></canvas></div>'));
+    equal(await t.run(`var a = document.querySelector('#a'), other = paint(120, 120, ground), out = [], imgs = () => [...a.querySelectorAll('img')].map((i) => i.src === picture ? 'first' : i.src === other ? 'other' : 'own');
+      var p = mount(a, { original: picture, alt: 'A leaf' }); await until(() => shows(p) === 'motion'); LivingPicture.unmount(a); out.push(imgs(), box(a), a.childNodes.length, getComputedStyle(a.firstChild).objectPosition);
+      p = mount(a, { original: other }); out.push(imgs(), a.firstChild.alt); await until(() => shows(p) === 'motion'); LivingPicture.unmount(a); await until(() => box(a) === '0,0,240,240'); out.push(imgs());
+      a.insertAdjacentHTML('beforeend', '<img alt="mine">'); p = mount(a); out.push(imgs(), p.fallback.alt); LivingPicture.unmount(a);
+      p = mount('#b', { original: picture }); var q = mount('#c', { original: other }); await until(() => shows(p) + shows(q) === 'motionmotion'); return out.concat(p.fallback.src === picture, q.fallback.src === other)`),
+    [['first'], '0,0,240,160', 1, '50% 50%', ['other'], '', ['other'], ['own'], 'mine', true, true], 'first, other scene, page brings its own, two canvases'); await t.close();
+  },
   'a finger that scrolls the page is not a touch of the picture': async () => {
     const t = await open(page(art('a', 'width:100%') + '<div style="height:3000px"></div>'), async (send) => {
       await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 700, deviceScaleFactor: 2, mobile: true }); await send('Emulation.setTouchEmulationEnabled', { enabled: true }); });

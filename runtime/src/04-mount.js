@@ -48,13 +48,16 @@ LP.mount = function (target, scene, opts) {
   var W = scene.size[0], H = scene.size[1];
   var canvas = el.tagName === 'CANVAS' ? el : document.createElement('canvas');
   var box = canvas === el ? el.parentNode : el;
-  var fallback = box && box.querySelector ? box.querySelector('img') : null, ownsFallback = false;
+  // The page's own image comes first. One an earlier mount here made is only taken over, with a new address: it may show another scene.
+  var images = box && box.querySelectorAll ? box.querySelectorAll('img') : [], fallback = null, made = null;
+  for (var ii = 0; ii < images.length; ii++) if (images[ii].__lpMadeFor === el) made = images[ii]; else if (!fallback && !images[ii].__lpMadeFor) fallback = images[ii];
+  if (fallback && made) made.parentNode.removeChild(made);
   if (!fallback && (opts.original || scene.original)) {
-    fallback = document.createElement('img'); ownsFallback = true;
+    fallback = made || document.createElement('img'); fallback.__lpMadeFor = el;
     var originalSrc = opts.original || scene.original;
     fallback.src = opts.assets && opts.assets[originalSrc] || (opts.original ? opts.original : (opts.base || '') + scene.original);
     fallback.alt = opts.alt || ''; fallback.style.cssText = 'display:block;width:100%;height:auto';
-    if (canvas === el) box.insertBefore(fallback, canvas); else box.appendChild(fallback);
+    if (canvas === el) box.insertBefore(fallback, canvas); else if (!made) box.appendChild(fallback);
   }
   if (!fallback) throw new Error('living-picture: provide the original fallback img, or options.original');
   var given = { position: fallback.style.objectPosition, transition: fallback.style.transition }, ownsPosition = false, ownsRatio = '';
@@ -545,9 +548,8 @@ LP.mount = function (target, scene, opts) {
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
-    // an original this mount added itself goes too, so the next mount here does not show it as its own fallback
-    if (ownsFallback && fallback.parentNode) fallback.parentNode.removeChild(fallback);
-    else { void fallback.offsetWidth; fallback.style.transition = given.transition; }      // settled first, so nothing slides
+    // The image stays, also one this mount made (the next mount here gives it its own picture): unmounting leaves no empty box.
+    void fallback.offsetWidth; fallback.style.transition = given.transition;      // settled first, so nothing slides
     // and the container's own styles: a picture of another shape may be mounted here next
     if (ownsPosition) el.style.position = '';
     if (ownsRatio && el.style.aspectRatio === ownsRatio) el.style.aspectRatio = '';
