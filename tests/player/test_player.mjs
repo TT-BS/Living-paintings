@@ -171,12 +171,14 @@ const tests = {
       function hide(h) { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); }
       await away(() => hide(true), () => hide(false)); await away(() => scrollTo(0, 3000), () => scrollTo(0, 0)); return out`), [true, true, true, true], 'idle, no jump'); await t.close();
   },
-  'many pictures on a page: those in view always play': async () => {
+  'many pictures on a page: those in view always play, those scrolled past are not built again': async () => {
     const ids = Array.from({ length: 9 }, (_, i) => 'm' + i), t = await open(page(ids.map((i) => art(i, 'width:240px;margin:0 0 60px')).join('')));
     equal(await t.run(`var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = []; await Promise.all(ps.map((p) => p.ready));
       function seen() { return ps.filter((p) => { var r = p.canvas.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }); }
       for (var y of [0, 99999, 0]) { scrollTo(0, y); await reported(); out.push(await until(() => seen().length > 1 && seen().every((p) => p.playing && shows(p) === 'motion')), ps.filter((p) => p.world.G).length <= 6); }
-      return out.concat(ps.filter((p) => p.error).length)`), [...Array(6).fill(true), 0], 'in view, contexts held'); await t.close();
+      LivingPicture.lib.LINGER = 700; var held = ps.map((p) => p.world.G), same = () => ps.every((p, i) => p.world.G === held[i]);
+      for (y of [500, 1000, 99999]) { scrollTo(0, y); await reported(); await frames(2); } out.push(same()); scrollTo(0, 800); await until(() => seen().length > 1 && seen().every((p) => shows(p) === 'motion')); out.push(!same());
+      return out.concat(ps.filter((p) => p.error).length)`), [...Array(8).fill(true), 0], 'in view, contexts held; none built on the way, then built'); await t.close();
   },
   'mounting and unmounting over and over leaves nothing behind': async () => {
     const t = await open(page(art('keep') + '<div id="slot"><img style="width: 240px;"></div>'));

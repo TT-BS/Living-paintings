@@ -21,6 +21,8 @@ LP.makeRoom = function () {
   var spare = LP.instances.filter(function (p) { return p.world.G && p.outOfSight(); }).sort(function (a, b) { return a.leftAt - b.leftAt; });
   while (spare.length && LP.live() >= LP.MAX_LIVE) spare.shift().park();
 };
+/* Milliseconds in view before a picture that gave its context up is built again: one that is scrolled past is not. */
+LP.LINGER = 150;
 LP.IMAGE_AWAY = '-99999px -99999px';
 /* Opt-in authored quiet windows. A declaration is not an inferred pose detector. */
 LP.restContract = function (scene) {
@@ -249,7 +251,19 @@ LP.mount = function (target, scene, opts) {
   // Out of sight and over the limit: only the still picture and the decoded images are kept.
   inst.outOfSight = function () { return !!G && !onscreen && !inst.scripted && canvas !== el; };
   inst.park = function () { if (!inst.outOfSight()) return; clearRest(); stop(); still(); releaseContext(); reset(); parked = true; };
+  var lingering = 0;
+  function wanted() { return parked && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed; }
+  function linger() {
+    if (!wanted() || lingering) return;
+    lingering = setTimeout(function () {
+      lingering = 0; if (!wanted()) return;
+      // a busy page may run this before it hears that the picture has left
+      var r = canvas.getBoundingClientRect(); if (r.bottom < -80 || r.top > window.innerHeight + 80) return linger();
+      unpark(); wake();
+    }, LP.LINGER);
+  }
   function unpark() {
+    clearTimeout(lingering); lingering = 0;
     if (parked) try { reset(); build(inst.images); } catch (error) { releaseContext(); fail(error); }
   }
   function fail(error) { inst.error = error; clearRest(); stop(); still(); status(); if (opts.onError) opts.onError(error); else if (root.console) root.console.warn(error); }
@@ -490,7 +504,7 @@ LP.mount = function (target, scene, opts) {
     if (inst.playing && !inst.disposed) raf = requestAnimationFrame(loop);
   }
   function wake() {
-    if (parked && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed) unpark();
+    linger();
     var should = !inst.disposed && !lost && !inst.error && !userPaused && visible && onscreen && !inst.reduced && !!G && !inst.scripted;
     try {
       if (!should) {
@@ -583,7 +597,7 @@ LP.mount = function (target, scene, opts) {
     removers.splice(0).forEach(function (remove) { remove(); });
     if (io) { io.disconnect(); io = null; }
     if (sizes) sizes.disconnect();
-    parked = false; releaseContext(true); inst.images = null;
+    parked = false; clearTimeout(lingering); releaseContext(true); inst.images = null;
     var ii = LP.instances.indexOf(inst); if (ii >= 0) LP.instances.splice(ii, 1);
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
@@ -708,7 +722,7 @@ LP.mount = function (target, scene, opts) {
     io = new IntersectionObserver(function (en) {
       var last = en[en.length - 1]; if (inst.disposed || last.target !== canvas) return;
       if (onscreen && !last.isIntersecting) inst.leftAt = performance.now();
-      onscreen = last.isIntersecting; wake();
+      onscreen = last.isIntersecting; if (!onscreen) { clearTimeout(lingering); lingering = 0; } wake();
     }, { rootMargin: '80px' }); io.observe(canvas);
   }
   // drawing keeps canvas and button in place; so does this while paused, when only the button is seen
