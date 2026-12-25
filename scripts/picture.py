@@ -144,9 +144,20 @@ def _whole(*paths):
                 os.remove(t)
 
 
+def _spare(a, *outs):
+    """The pictures a command reads stay as they are, whatever name its result is given; and two results are two files."""
+    for p in outs:
+        if os.path.exists(p) and any(os.path.samefile(p, i) for i in _inputs(a)):
+            raise ValueError("the result would be written over the picture itself (%s): choose another --out" % p)
+    if len(set(map(os.path.realpath, outs))) < len(outs):
+        raise ValueError("--out and --review are both %s: give each a name of its own" % outs[0])
+
+
 def cmd_prepare(a):
     from PIL import Image
     from lp import imgops as io
+    dst = os.path.join(a.out, "picture.png")
+    _spare(a, dst)
     rgb, s = io.load_u8(a.source, a.max)
     if a.crop:
         x0, y0, x1, y1 = [int(round(v * s)) for v in a.crop]
@@ -155,7 +166,6 @@ def cmd_prepare(a):
         if not rgb.size:
             raise ValueError("--crop %g %g %g %g holds nothing of the picture, which is %dx%d px (left top right bottom)"
                              % (tuple(a.crop) + (round(W / s), round(H / s))))
-    dst = os.path.join(a.out, "picture.png")
     with _whole(dst) as (tmp,):
         io.save_image(Image.fromarray(rgb), tmp)   # the decoded levels themselves, without a trip through floats
     print(_j({"picture": dst, "size": [rgb.shape[1], rgb.shape[0]], "scale_from_source": s}))
@@ -164,6 +174,8 @@ def cmd_prepare(a):
 def cmd_look(a):
     from PIL import Image, ImageDraw
     from lp import imgops as io
+    out = a.out or (os.path.splitext(a.image)[0] + "-look.jpg")
+    _spare(a, out)
     rgb, _ = io.load_rgb(a.image)
     H, W = rgb.shape[:2]
     x0, y0, x1, y1 = (0, 0, W, H) if not a.box else [int(v) for v in a.box]
@@ -217,7 +229,6 @@ def cmd_look(a):
         for poly in _given("--poly", a.poly, [[[10, 10], [90, 80]]], none=True):      # two points: a line
             q = [((p[0] - x0) * k, (p[1] - y0) * k) for p in poly]
             d.line(q + q[:1], fill=(255, 0, 255), width=2)
-    out = a.out or (os.path.splitext(a.image)[0] + "-look.jpg")
     with _whole(out) as (tmp,):
         if out.lower().endswith(".png"):
             im.save(tmp, "PNG")
@@ -255,6 +266,7 @@ def cmd_diff(a):
     import numpy as np
     from PIL import Image
     from lp import imgops as io
+    _spare(a, *([a.out] if a.out else []))
     A, _ = io.load_image(a.a)
     B, _ = io.load_image(a.b)
     resampled = A.shape[:2] != B.shape[:2]
@@ -282,6 +294,7 @@ def cmd_diff(a):
 
 def cmd_sheet(a):
     from lp import sheets
+    _spare(a, a.out)
     if a.rhythm:
         print(_j(sheets.rhythm(a.frames, a.out, box=a.box)))
         return
@@ -339,6 +352,7 @@ def cmd_dewatermark(a):
     elif os.path.splitext(out)[1].lower() != ".png":
         out = os.path.splitext(out)[0] + ".png"          # the restored picture stays lossless
     review = a.review or os.path.splitext(out)[0] + "-review.jpg"
+    _spare(a, out, review)
     with _whole(out, review) as (t_out, t_review):
         rep = watermark.run(a.image, t_out, review=t_review, pill=a.pill, line=a.line, mode=a.mode)
     if rep.get("found"):
@@ -356,6 +370,7 @@ def cmd_rectify(a):
     elif os.path.splitext(out)[1].lower() != ".png":
         out = os.path.splitext(out)[0] + ".png"          # the corrected picture stays lossless
     review = a.review or os.path.splitext(out)[0] + "-review.jpg"
+    _spare(a, out, review)
     with _whole(out, review) as (t_out, t_review):
         code, rep = photo.rectify(a.photo, t_out, review=t_review, corners=a.corners, frame=a.frame, lens=a.lens,
                                   light=a.light, color=a.color, max_side=a.max)

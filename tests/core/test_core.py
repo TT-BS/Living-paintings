@@ -958,6 +958,21 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_(tool + ["sheet", self.pic, "--out", out, "--zoom", "0"])[0], 0)
         self.assertEqual(self.run_(tool + ["palette", self.pic, "--poly", "[[4,4],[28,20]]"])[0], 2)
 
+    def test_the_picture_that_is_read_is_never_written_over(self):
+        tool = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")]
+        own, link = os.path.join(self.d, "picture.png"), os.path.join(self.d, "link.png")
+        shutil.copyfile(self.pic, own)
+        os.symlink(own, link)
+        with open(own, "rb") as f:
+            before = f.read()
+        for args in (["prepare", own, "--out", self.d, "--max", "8"], ["prepare", link, "--out", self.d],
+                     ["look", own, "--out", own], ["rectify", own, "--out", own], ["dewatermark", own, "--out", own],
+                     ["sheet", self.pic, own, "--out", own], ["diff", self.pic, own, "--out", own], ["rectify", self.pic, "--out", link, "--review", own]):
+            code, said, _ = self.run_(tool + args)
+            self.assertEqual((code, "written over" in said["error"] or "of its own" in said["error"]), (2, True), args)
+            with open(own, "rb") as f:
+                self.assertEqual(f.read(), before)
+
     def test_a_redirected_error_is_still_seen_once(self):
         cmd = [sys.executable, os.path.join(ROOT, "scripts", "picture.py"), "look", self.pic, "--grod", "5"]
         code, said, err = self.run_(cmd)
