@@ -20,6 +20,8 @@ fetch('art/scene.json').then(r => {
 </script>
 ```
 
+也可以不写脚本：容器加`data-living-picture="art/scene.json"`，页面只引用`hooks.js`（若有）和`living-picture.js`，播放器自行读取并挂载；`site/index.html`就是这样写的。网站的Content-Security-Policy禁止内联脚本时用这种方式，只需`script-src`、`connect-src`、`img-src`允许这些文件所在的源。素材放在别的域名时，该域名要返回`Access-Control-Allow-Origin`，否则WebGL不能读图层，画面停在原图。
+
 若scene引用hooksId，先加载bundle生成的hooks.js，再挂载。自包含页已经处理hooks与assets，不要重复执行第二次挂载。组件离开时调用`LivingPicture.unmount(element)`；它也取消尚未完成的autoMount请求。手动fetch的取消由组件负责，已卸载组件不能再mount。
 
 ## 状态约定
@@ -27,13 +29,19 @@ fetch('art/scene.json').then(r => {
 - pause/reset恢复工作原图并复位；play从明确的初始状态继续。seek/advance/snapshot是确定性验证接口，不代表用户暂停。
 - 初始减少动态不加载动画层、不建立GL；原图正常解码。运行中偏好切换取消等待并释放图形资源。媒体恢复、context恢复和迟到请求都受实例生命周期约束。
 - 隐藏或离屏停止实时绘制，保留当前状态；这不同于用户暂停回原图，也不表示初始离屏挂载零加载。
+- 减少动态、WebGL不可用、着色器或图层加载失败、图形上下文丢失时显示原图，暂停按钮随之隐藏。`ready`在失败时拒绝；不处理它也不会再报一次未捕获错误，失败由`onError`或控制台警告报告。加载失败后可再调`play()`重试。
+- 打印时换成原图（WebGL画布打印出来是空白），打印后继续。
+- 触摸不拦截页面滚动。手指按下后在原处抬起才算点画，滚动经过不算；鼠标按左键即算。
+- 浏览器同时只保留有限个WebGL上下文（桌面约16个，Android约8个），超出就丢掉最早的，哪怕它正在屏幕上。所以同页已有6个在用时，离屏最久的画先交出上下文，只留原图和解码后的素材，回到视口附近再重建并从头开始（起始帧就是原画）。这样的画`ready`照常完成；`seek`会立即重建它。6幅以内的页面不受影响。
+- 卸载时立即释放上下文、监听和定时器，并撤去播放器给容器加的`position`与`aspect-ratio`。自己提供`<canvas>`作挂载目标时，上下文归页面所有，播放器不释放它。
 - 安静段的停算与唤醒遵守[runtime-rest-contract.md](runtime-rest-contract.md)；只有工具实际支持的场景声明可用，不能把任意低速运动判作静止。
-- 透明动画显示canvas时隐藏底下原图，避免重复alpha覆盖；回退时恢复原图。第三方页面不要另加第二份动态叠层。
+- 透明动画显示canvas时隐藏底下原图，避免重复alpha覆盖；回退时恢复原图。隐藏的做法是用`object-position`把画面移出原图自己的框：`<img>`仍在页面里，读屏软件照常读到`alt`，边框和阴影也不消失。播放期间`object-position`和`transition`由播放器管理，不要另改。第三方页面不要另加第二份动态叠层。
+- canvas紧跟在原图后面，正好盖住原图的内容框，而不是整个容器：图注、内边距、居中、`object-fit`与`object-position`、圆角和`filter`都跟随原图；包在图外的链接仍可点击，叠在图上的标题仍在上面。原图自身的`transform`、`opacity`、`mix-blend-mode`不跟随，需要时加在容器上。
 
 ## 加载体积
 
 - 打包时用`bundle --format lossless`：每层取PNG与无损WebP中较小者，解码像素相同；示例图连同原图回退从91 KB降到60 KB，笔触细密的画省得少。WebP需Safari 14以上。
-- 服务器对`.js`、`.json`开启gzip或brotli（播放器约128 KB，gzip后约40 KB）；图片已压缩，不必再压。
+- 服务器对`.js`、`.json`开启gzip或brotli（播放器约138 KB，gzip后约44 KB）；图片已压缩，不必再压。
 - 文件名不含版本号，重新打包后名字不变。要长期缓存，就把整个`site/`放进带版本的目录（如`art-v3/`）并改`base`；否则用`Cache-Control: no-cache`让浏览器每次核对。
 - 首屏的画：`<img>`先显示原图，不等脚本。脚本可加`defer`，挂载代码随之放到`DOMContentLoaded`之后。首屏以下的画，`<img>`加`loading="lazy"`，并在接近视口时才fetch场景与挂载。
 

@@ -243,6 +243,7 @@ def _uri(data, mime):
     return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
 
 
+# The box states both its sides: Safari 14 knows neither aspect-ratio nor inset, and would give it no height.
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -250,11 +251,11 @@ PAGE = """<!doctype html>
 <style>
   html, body { margin: 0; height: 100%%; background: %(bg)s; }
   body { display: flex; align-items: center; justify-content: center; }
-  .living-picture { position: relative; width: min(94vw, calc(94vh * %(w)d / %(h)d)); aspect-ratio: %(w)d / %(h)d; overflow: hidden; }
-  .living-picture > img { position: absolute; inset: 0; width: 100%%; height: 100%%; display: block; }
+  .living-picture { position: relative; width: min(94vw, calc(94vh * %(w)d / %(h)d)); height: min(94vh, calc(94vw * %(h)d / %(w)d)); overflow: hidden; }
+  .living-picture > img { position: absolute; left: 0; top: 0; width: 100%%; height: 100%%; display: block; }
 </style></head>
 <body>
-<div class="living-picture" id="picture"><img src="%(fallback)s" alt="%(alt)s"></div>
+<div class="living-picture" id="picture"%(mount)s><img src="%(fallback)s" alt="%(alt)s"></div>
 %(scripts)s
 </body></html>
 """
@@ -413,12 +414,11 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
 
     title, alt = html.escape(title or "Living picture"), html.escape(alt)
     W, H = scene["size"]
-    served = ('%s<script src="living-picture.js"></script>\n<script>\n'
-              'fetch("scene.json").then(function(r){return r.json()}).then(function(scene){'
-              'window.__lp=LivingPicture.mount("#picture",scene,{});});\n</script>'
-              % ('<script src="hooks.js"></script>\n' if hooks_src else ""))
+    # the player finds data-living-picture by itself: no inline script, so a strict Content-Security-Policy allows the page
+    served = '%s<script src="living-picture.js"></script>' % ('<script src="hooks.js"></script>\n' if hooks_src else "")
     with open(os.path.join(site, "index.html"), "w", encoding="utf-8") as f:
-        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback="picture.png", alt=alt, scripts=served))
+        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback="picture.png", alt=alt, scripts=served,
+                        mount=' data-living-picture="scene.json"'))
 
     inline = ("<script>\n%s\n</script>\n<script>\n%svar scene=%s;\nvar assets=%s;\n"
               "assets['picture.png']=document.querySelector('#picture > img').src;\n"
@@ -426,7 +426,7 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
               % (js, reg, _script_json(scene), _script_json(assets)))
     single = os.path.join(out_dir, "index.html")
     with open(single, "w", encoding="utf-8") as f:
-        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline))
+        f.write(PAGE % dict(title=title, bg=bg, w=W, h=H, fallback=_uri(fb, fb_mime), alt=alt, scripts=inline, mount=""))
     log("bundled %d layers, %.0f KB of images -> %s" % (len(scene["layers"]), total / 1024.0, single))
     return {"page": single, "site": site, "layers": len(scene["layers"]), "image_kb": round(total / 1024.0),
             "scene_warnings": warnings, "asset_contract": scene["assetContract"]}

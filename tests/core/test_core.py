@@ -235,6 +235,25 @@ class Bundle(unittest.TestCase):
         self.assertNotIn("<i>T</i>", page)
         self.assertIn('alt="a &quot;b&quot;"', page)
 
+    def test_page_needs_neither_aspect_ratio_nor_an_inline_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, "work"))
+            Image.new("RGB", (80, 60), (9, 99, 199)).save(os.path.join(folder, "work", "picture.png"))
+            with open(os.path.join(folder, "work", "layers.json"), "w") as f:
+                json.dump({"size": [80, 60], "layers": [{"id": "a", "src": "picture.png", "rect": [0, 0, 80, 60]}]}, f)
+            with open(os.path.join(folder, "scene.json"), "w") as f:
+                json.dump({"layers": [{"id": "a"}]}, f)
+            bundle.bundle(os.path.join(folder, "scene.json"), os.path.join(folder, "out"), log=lambda m: None)
+            pages = []
+            for name in ("index.html", os.path.join("site", "index.html")):
+                with open(os.path.join(folder, "out", name), encoding="utf-8") as f:
+                    pages.append(f.read())
+        for page in pages:                                  # Safari 14: the box must have a height of its own
+            self.assertIn("height: min(94vh, calc(94vw * 60 / 80))", page.split("</style>")[0])
+        # a site's Content-Security-Policy may forbid inline scripts: every script comes from a file
+        self.assertIn('data-living-picture="scene.json"', pages[1])
+        self.assertEqual(pages[1].count("<script"), pages[1].count("<script src="))
+
 
 class Photo(unittest.TestCase):
     def test_spline_in_bands_equals_the_whole(self):
