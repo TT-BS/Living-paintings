@@ -47,6 +47,7 @@ const art = (id, style) => `<div id="${id}" style="${style || 'width:240px'}"><i
 
 const pages = [];      // [html, headers], served as /0, /1, ...
 const server = http.createServer((q, r) => {
+  if (q.url === '/never') return;      // an image that is still loading
   const js = { '/player.js': player, '/fixture.js': fixture, '/start.js': 'LivingPicture.lib.FS = ownShader; var P = mount("#a");' }[q.url], [html, headers] = pages[q.url.slice(1)] || [];
   r.writeHead(js || html ? 200 : 500, { 'content-type': js ? 'text/javascript' : 'text/html', ...headers }); r.end(js || html);
 });
@@ -144,6 +145,18 @@ const tests = {
     equal(await t.run(`q.fallback.src = paint(100, 100, ground); await until(() => box(q.fallback).endsWith('200,200')); await frames(3); return [box(q.canvas) === box(q.fallback), getComputedStyle(q.canvas).objectFit]`), [true, 'cover'], 'a square crop');
     await t.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 500, deviceScaleFactor: 1, mobile: false });
     equal(await t.run(`return await until(() => getComputedStyle(q.canvas).objectPosition === '0px 0px')`), true, 'its position on a small screen'); await t.close();
+  },
+  'round wrappers, strips that scroll, closed tabs, slow images, text in the same grid cell': async () => {
+    const t = await open(page('<div id="round" style="width:240px"><div style="overflow:hidden;border-radius:50px"><img style="width:100%;display:block"></div></div><div id="strip" style="width:200px"><div style="overflow:auto"><img style="width:300px;display:block"></div></div>'
+      + '<div id="tab" style="display:none"><div id="wide"><img style="width:120px;display:block"></div></div><div id="slow" style="width:200px"><img style="width:100%;display:block"><p>Caption</p></div><div id="cell" style="display:grid;width:90px"><img style="grid-area:1/1;width:100%"><p id="t" style="grid-area:1/1;margin:0">Title</p></div>',
+      ''), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 900, deviceScaleFactor: 1, mobile: false }));
+    equal(await t.run(`var $ = (s) => document.querySelector(s), out = {}, late = new Image(); late.src = '/never'; $('#slow img').replaceWith(late); var styles = () => [...document.body.querySelectorAll('*')].map((e) => e.tagName + e.style.cssText).join(), was = styles();
+      var [a, b, c, d, e] = ['#round', '#strip', '#wide', '#slow', '#cell'].map((s) => mount(s)); await until(() => shows(a) + shows(b) + shows(e) === 'motionmotionmotion');
+      [a, b, c, d, e].forEach((p) => { p.canvas.style.pointerEvents = 'auto'; }); out.round = [[5, 5], [120, 80]].map((p) => document.elementFromPoint(...p) === a.canvas);
+      $('#strip div').scrollLeft = 70; await frames(3); out.strip = box(b.canvas) === box(b.fallback) && box(b.canvas).startsWith('-70'); await d.ready; await frames(3); out.slow = d.canvas.offsetHeight;
+      $('#tab').style.display = ''; await until(() => shows(c) === 'motion'); out.tab = $('#wide').offsetHeight; var r = $('#t').getBoundingClientRect(); out.cell = document.elementFromPoint(r.x + 5, r.y + 5).id;
+      [a, b, c, d, e].forEach((p) => p.destroy()); $('#tab').style.display = 'none'; out.clean = styles() === was; return out`),
+    { round: [false, true], strip: true, slow: 0, tab: 80, cell: 't', clean: true }, 'cut off, scrolled along, canvas height, container height, on top, styles after unmounting'); await t.close();
   },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));

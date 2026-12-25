@@ -84,22 +84,41 @@ LP.mount = function (target, scene, opts) {
     if (canvas === el) box.insertBefore(fallback, canvas); else if (!made) box.appendChild(fallback);
   }
   if (!fallback) throw new Error('living-picture: provide the original fallback img, or options.original');
-  var given = { position: fallback.style.objectPosition, transition: fallback.style.transitionProperty }, ownsPosition = false, ownsRatio = '';
+  var given = { position: fallback.style.objectPosition, transition: fallback.style.transitionProperty }, ownsPosition = false, ownsRatio = '', ownsLayer = false, holders = [];
   // a page's "transition: all" would slide the image back in after a pause
   fallback.style.transitionProperty = (getComputedStyle(fallback).transitionProperty || 'all').replace(/\ball\b/, LP.TRANSITIONS).replace(/object-position/, '--none');
   if (canvas !== el) {
     if (/^(static)?$/.test(getComputedStyle(el).position)) { el.style.position = 'relative'; ownsPosition = true; }      // '' while not in the page yet
-    if (!el.style.aspectRatio && !(el.clientHeight > 4)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
+    // an empty container is given the scene's height, unless (in a closed tab) the image will give it its own
+    if (!el.style.aspectRatio && !(el.clientHeight > 4) && !(givesHeight() && fallback.naturalWidth)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
+    // a wrapper that cuts the image off (round corners, a strip that scrolls) cuts off the canvas only if the canvas is positioned in it
+    for (var n = fallback.parentNode; n && n !== el; n = n.parentNode) if (cutsOff(n)) { n.style.position = 'relative'; holders.push(n); }
     canvas.style.cssText = LP.BARE + 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0;background:none;outline:0;pointer-events:none'; canvas.setAttribute('aria-hidden', 'true');
     // Right after the image: what the page lays over the image stays over it. Before it would do too, unless the image has a background
     // to cover the canvas with; and the end, unless something there lies over the image. The image itself stays what the pointer meets.
-    var css = getComputedStyle(fallback), r1 = fallback.getBoundingClientRect(), places = [fallback.nextSibling], free = r1.width > 0 && r1.height > 0;
-    if (css.backgroundColor === 'rgba(0, 0, 0, 0)' && css.backgroundImage === 'none') places.push(fallback);
-    for (var s = fallback.nextElementSibling; s; s = s.nextElementSibling) {
-      var r2 = s.getBoundingClientRect(); if (r2.left < r1.right - 1 && r2.right > r1.left + 1 && r2.top < r1.bottom - 1 && r2.bottom > r1.top + 1) free = false;
-    }
-    if (free) places.push(null);
+    var places = [fallback.nextSibling];
+    if (bare()) places.push(fallback);
+    if (fallback.offsetHeight && !over().length) places.push(null);
     LP.tuckIn(canvas, fallback.parentNode, fallback, places);
+  }
+  function givesHeight() { var s = getComputedStyle(fallback); return fallback.__lpMadeFor !== el && s.display !== 'none' && !/absolute|fixed/.test(s.position); }
+  function bare() { var s = getComputedStyle(fallback); return s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.backgroundImage === 'none'; }
+  // what comes after the image and lies over it
+  function over() {
+    var a = fallback.getBoundingClientRect(), list = [];
+    for (var s = fallback.nextElementSibling; s; s = s.nextElementSibling) {
+      var b = s.getBoundingClientRect(); if (s !== canvas && s !== btn && b.left < a.right - 2 && b.right > a.left + 2 && b.top < a.bottom - 2 && b.bottom > a.top + 2) list.push(s);
+    }
+    return list;
+  }
+  function cutsOff(n) {
+    var s = getComputedStyle(n); if (s.position !== 'static' || s.overflowX === 'visible' && s.overflowY === 'visible') return false;
+    // not if something in it is positioned from further out: that would move
+    return ![].some.call(n.querySelectorAll('*'), function (e) {
+      if (!/absolute/.test(getComputedStyle(e).position)) return false;
+      for (var a = e.parentNode; a !== n; a = a.parentNode) if (getComputedStyle(a).position !== 'static') return false;
+      return true;
+    });
   }
   var mq = opts.motion !== 'force' && typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   var world = {
@@ -132,6 +151,7 @@ LP.mount = function (target, scene, opts) {
     if (canvas === el) return;
     var c = canvas.style, fixed = look.position === 'fixed'; if (fixed !== (c.position === 'fixed')) c.position = fixed ? 'fixed' : 'absolute';
     var p = canvas.offsetParent || fixed && document.documentElement, w = fallback.offsetWidth, h = fallback.offsetHeight;
+    if (p && !(w && h) && !fallback.complete && !ownsRatio && look.display !== 'none') { c.width = c.height = '0'; laid = ''; }      // still loading: do not cover the caption
     if (!p || !w || !h) return;
     if (away && c.opacity !== look.opacity) c.opacity = look.opacity;
     var at = placeIn(p), x = at[0], y = at[1], followed = LP.FOLLOWED.map(function (k) { return look[k]; });
@@ -163,7 +183,12 @@ LP.mount = function (target, scene, opts) {
     LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; });
     var o = look.transformOrigin.split(' '); c.transformOrigin = parseFloat(o[0]) - l + 'px ' + (parseFloat(o[1]) - t) + 'px';
     // a z-index counts for positioned elements and for the items of a flex box or grid; the button stays above
-    var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto'; c.zIndex = z;
+    var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto';
+    // text laid over the image without being positioned (both in one grid cell, a negative margin) would be under anything positioned: go below it
+    if (z === 'auto' && look.position === 'static' && fallback.parentNode === el && bare() && over().some(function (e) { return getComputedStyle(e).position === 'static'; })) {
+      z = '-1'; if (!ownsLayer) { ownsLayer = true; el.style.isolation = 'isolate'; }
+    }
+    c.zIndex = z;
     if (btn) btn.style.zIndex = Math.max(parseInt(z, 10) || 0, btn.nextElementSibling ? 1 : 0) || '';
     fit = look.objectFit || 'fill';
     // another crop for this screen size (srcset, <picture>): the scene keeps its shape and is cropped too
@@ -622,6 +647,8 @@ LP.mount = function (target, scene, opts) {
     void fallback.offsetWidth; fallback.style.transitionProperty = given.transition;      // settled first, so nothing slides
     // and the container's own styles: a picture of another shape may be mounted here next
     if (ownsPosition) el.style.position = '';
+    if (ownsLayer) el.style.isolation = '';
+    holders.forEach(function (n) { n.style.position = ''; });
     if (ownsRatio && el.style.aspectRatio === ownsRatio) el.style.aspectRatio = '';
   };
 
@@ -736,6 +763,7 @@ LP.mount = function (target, scene, opts) {
   // a mouse that moves with its button down is meant for the picture; an image would be dragged off as a ghost
   listen(el, 'dragstart', function (e) { if (e.target === fallback && away && !fallback.hasAttribute('draggable')) e.preventDefault(); });
   listen(window, 'pointerup', onUp, { passive: true }); listen(window, 'pointercancel', onUp, { passive: true });
+  listen(fallback, 'load', function () { if (ownsRatio && givesHeight()) { if (el.style.aspectRatio === ownsRatio) el.style.aspectRatio = ''; ownsRatio = ''; } });
   listen(window, 'beforeprint', onPrint); listen(window, 'afterprint', onPrint);
   listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
   if (typeof IntersectionObserver === 'function') {
