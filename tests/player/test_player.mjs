@@ -210,6 +210,16 @@ const tests = {
       function hide(h) { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); }
       await away(() => hide(true), () => hide(false)); await away(() => scrollTo(0, 3000), () => scrollTo(0, 0)); return out`), [true, true, true, true], 'idle, no jump'); await t.close();
   },
+  'an image the page hides takes canvas and button with it, moving or paused, and both come back with it': async () => {
+    const t = await open(page(art('a') + art('b') + '<div id="c" style="width:120px"><img style="display:none"></div>', '.v #a img { visibility: hidden } .d #a img { display: none !important }'));
+    equal(await t.run(`LivingPicture.lib.WATCH = 40; var p = mount('#a'), q = mount('#b'), c = mount('#c'), out = [], button = document.querySelector('#a button'), hide = (k) => { document.body.className = k; };
+      function there(e) { return e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible'; } function ours() { return [there(p.canvas), there(button)].join(); }
+      await until(() => shows(p) + shows(q) === 'motionmotion' && c.playing); out.push(box(c.canvas).slice(-6));
+      for (var k of ['v', 'd']) { hide(k); await until(() => ours() === 'false,false'); var n = p.renders; await frames(9); out.push(p.playing, p.renders === n, getComputedStyle(p.fallback).objectPosition); hide(''); await until(() => ours() === 'true,true' && shows(p) === 'motion'); out.push(p.world.time < 0.5); }
+      p.pause(); for (k of ['v', 'd']) { hide(k); await until(() => !there(button)); hide(''); await until(() => there(button)); } out.push(shows(p)); p.play();
+      LivingPicture.lib.MAX_LIVE = 2; LivingPicture.lib.REGAIN = 100; hide('v'); await until(() => !p.playing); q.canvas.getContext('webgl').getExtension('WEBGL_lose_context').loseContext(); await until(() => !q.playing); await until(() => q.playing); out.push(p.world.G); hide(''); await until(() => shows(p) === 'motion'); return out`),
+    ['120,80', ...Array(2).fill([false, true, '50% 50%', true]).flat(), 'image', null], 'an image never shown: the canvas fills the container; hidden twice: plays, idle, image, begins anew; paused; hidden, it gives its context to one that lost its own'); await t.close();
+  },
   'many pictures on a page: those in view always play, those scrolled past are not built again': async () => {
     const ids = Array.from({ length: 9 }, (_, i) => 'm' + i), t = await open(page(ids.map((i) => art(i, 'width:240px;margin:0 0 60px')).join('')));
     equal(await t.run(`var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = []; await Promise.all(ps.map((p) => p.ready));

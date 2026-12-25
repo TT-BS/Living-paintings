@@ -25,11 +25,13 @@ LP.makeRoom = function () {
 LP.LINGER = 150;
 /* Milliseconds a picture in view waits for the browser to give back a context it took away, before it asks for a new one. */
 LP.REGAIN = 1000;
+/* Milliseconds between two looks at whether the page hides the image, while nothing is drawn. */
+LP.WATCH = 250;
 LP.IMAGE_AWAY = '-99999px -99999px';
 /* What the page does to the image, it does to the moving picture too: a zoom on hover, a fade, a mask. */
 LP.FOLLOWED = ['transform', 'translate', 'scale', 'rotate', 'filter', 'mixBlendMode', 'clipPath', 'mask'];
 /* "transition: all", less the object-position that the player moves. */
-LP.TRANSITIONS = 'opacity, transform, translate, scale, rotate, filter, box-shadow, clip-path, width, height, max-width, max-height, margin, padding, border, border-radius, ' +
+LP.TRANSITIONS = 'opacity, visibility, transform, translate, scale, rotate, filter, box-shadow, clip-path, width, height, max-width, max-height, margin, padding, border, border-radius, ' +
   'outline, background-color, top, right, bottom, left';
 /* Opt-in authored quiet windows. A declaration is not an inferred pose detector. */
 LP.restContract = function (scene) {
@@ -176,8 +178,26 @@ LP.mount = function (target, scene, opts) {
     for (var e = fallback; e && e !== p; e = e.offsetParent) { if (e !== fallback) { x += e.clientLeft; y += e.clientTop; } x += e.offsetLeft; y += e.offsetTop; }
     return [x, y];
   }
+  // The page hides the image itself: a slide of a carousel, a picture for wide screens only. Canvas and button go with it, nothing is drawn, and
+  // it begins anew when the image is shown again. An image that has "display: none" from the start is not meant: there the canvas fills the container.
+  var gone = false, boxed = false, watching = 0;
+  function follow() {
+    var none = look.display === 'none'; if (look.display && !none) boxed = true;
+    var hidden = none && boxed || /hidden|collapse/.test(look.visibility);
+    if (hidden === gone) return;
+    gone = hidden; canvas.style.visibility = gone ? 'hidden' : ''; canvas.style.display = gone && none ? 'none' : 'block';
+    if (gone) { inst.leftAt = performance.now(); clearRest(); stop(); still(); } else { if (G && !inst.scripted) rewind(); place(); }
+    wake(); if (gone) roomMade();
+  }
+  // While a picture moves, each frame looks. Else nothing would tell of a change of visibility, so there is a look now and then
+  // at what can be seen of ours, or has to come back. (Of "display: none" the ResizeObserver tells.)
+  function watch() {
+    if (watching || !(gone || userPaused && btn) || canvas === el || !onscreen || !visible || inst.reduced || inst.error || inst.disposed) return;
+    watching = setTimeout(function () { watching = 0; try { follow(); } catch (error) { fail(error); } watch(); }, LP.WATCH);
+  }
   function place() {
     if (canvas === el) return;
+    follow(); if (gone) return;
     var c = canvas.style, fixed = look.position === 'fixed'; if (fixed !== (c.position === 'fixed')) c.position = fixed ? 'fixed' : 'absolute';
     var p = canvas.offsetParent || fixed && document.documentElement, w = fallback.offsetWidth, h = fallback.offsetHeight;
     if (p && !(w && h) && !fallback.complete && !ownsRatio && look.display !== 'none') { c.width = c.height = '0'; laid = ''; }      // still loading: do not cover the caption
@@ -342,11 +362,12 @@ LP.mount = function (target, scene, opts) {
     letGo(made); inst.ready = initialize(); inst.ready.catch(function () {});
   }
   // Out of sight and over the limit: only the still picture and the decoded images are kept.
-  inst.outOfSight = function () { return !!G && !onscreen && !inst.scripted && canvas !== el; };
+  inst.outOfSight = function () { return !!G && (!onscreen || gone) && !inst.scripted && canvas !== el; };
   inst.park = function () { if (!inst.outOfSight()) return; clearRest(); stop(); still(); releaseContext(); reset(); parked = true; };
   var lingering = 0;
-  function wanted() { return (parked || lost && losses < 4 && canvas !== el && !inst.scripted) && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed; }
+  function wanted() { return (parked || lost && losses < 4 && canvas !== el && !inst.scripted) && onscreen && !gone && visible && !userPaused && !inst.reduced && !inst.disposed; }
   inst.linger = linger;
+  function roomMade() { LP.instances.forEach(function (p) { p.linger(); }); }      // one may be waiting for a context
   function linger() {
     if (!wanted() || lingering) return;
     var r = canvas.getBoundingClientRect(), t = performance.now();
@@ -425,7 +446,7 @@ LP.mount = function (target, scene, opts) {
     var cw, chh;
     if (inst.fixedSize) { cw = inst.fixedSize[0]; chh = inst.fixedSize[1]; }      // capture: no layout read needed
     else {
-      place();
+      place(); if (gone && !inst.scripted) return false;
       // "object-fit: none" shows one canvas pixel per CSS pixel, so it gets no extra resolution
       var dpr = fit === 'none' ? 1 : Math.min(opts.maxDpr || 2, window.devicePixelRatio || 1), shown = shownSize(canvas.clientWidth || W, canvas.clientHeight || H);
       cw = Math.max(2, Math.round(shown[0] * dpr)); chh = Math.max(2, Math.round(shown[1] * dpr));
@@ -603,7 +624,7 @@ LP.mount = function (target, scene, opts) {
   }
   function wake() {
     linger();
-    var should = !inst.disposed && !lost && !inst.error && !userPaused && visible && onscreen && !inst.reduced && !!G && !inst.scripted;
+    var should = !inst.disposed && !lost && !inst.error && !userPaused && visible && onscreen && !gone && !inst.reduced && !!G && !inst.scripted;
     try {
       if (!should) {
         if (sleep && !inst.disposed && !inst.reduced && !lost && !userPaused && !inst.scripted && !inst.error) {
@@ -615,11 +636,11 @@ LP.mount = function (target, scene, opts) {
         stop();
       } else if (!tryRest() && !inst.playing) { inst.playing = true; lastNow = performance.now(); if (!raf) raf = requestAnimationFrame(loop); }
     } catch (error) { fail(error); }
-    if (userPaused || inst.reduced || inst.disposed || lost) still();
-    status();
+    if (userPaused || inst.reduced || inst.disposed || lost || gone && !inst.scripted) still();
+    status(); watch();
   }
   function status() {
-    var none = inst.reduced || inst.error || lost;
+    var none = inst.reduced || inst.error || lost || gone;
     if (!btn) return;
     // the label says what a press does, so no pressed state beside it; nothing to pause (or on paper), no button
     btn.style.display = none || printing ? 'none' : ''; btn.textContent = userPaused ? '▶' : '❚❚';
@@ -674,7 +695,7 @@ LP.mount = function (target, scene, opts) {
   };
   inst.snapshot = function (type, q) {
     if (inst.disposed) throw new Error('living-picture: instance destroyed');
-    if (inst.error || inst.reduced || inst.resting || userPaused && !inst.scripted || !G || lost) {
+    if (inst.error || inst.reduced || inst.resting || (userPaused || gone) && !inst.scripted || !G || lost) {
       var original = document.createElement('canvas'), fs0 = inst.fixedSize;   // capture: every frame the same size
       original.width = fs0 ? fs0[0] : fallback.naturalWidth || W; original.height = fs0 ? fs0[1] : fallback.naturalHeight || H;
       original.getContext('2d').drawImage(fallback, 0, 0, original.width, original.height);
@@ -693,9 +714,9 @@ LP.mount = function (target, scene, opts) {
     removers.splice(0).forEach(function (remove) { remove(); });
     if (io) { io.disconnect(); io = null; }
     if (sizes) sizes.disconnect();
-    parked = false; clearTimeout(lingering); releaseContext(true); inst.images = null;
+    parked = false; clearTimeout(lingering); clearTimeout(watching); releaseContext(true); inst.images = null;
     var ii = LP.instances.indexOf(inst); if (ii >= 0) LP.instances.splice(ii, 1);
-    LP.instances.forEach(function (p) { p.linger(); });
+    roomMade();
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
@@ -803,7 +824,7 @@ LP.mount = function (target, scene, opts) {
     pending = loads.then(function (images) {
       if (inst.disposed || inst.reduced || lost || ticket !== generation) return inst;
       inst.images = images; inst.error = null; reset();
-      if (!onscreen && !inst.scripted && canvas !== el && LP.live() >= LP.MAX_LIVE) { parked = true; still(); wake(); return inst; }      // built once it comes near the screen
+      if ((!onscreen || gone) && !inst.scripted && canvas !== el && LP.live() >= LP.MAX_LIVE) { parked = true; still(); wake(); return inst; }      // built once it comes near the screen
       build(images); render(); still(); wake(); return inst;
     }).catch(function (error) {
       if (inst.disposed || inst.reduced || ticket !== generation || error.name === 'AbortError') return inst;
@@ -830,7 +851,7 @@ LP.mount = function (target, scene, opts) {
       var left = onscreen && !last.isIntersecting; onscreen = last.isIntersecting;
       if (left) inst.leftAt = performance.now();
       if (!onscreen) { clearTimeout(lingering); lingering = losses = 0; shelve(); }
-      wake(); if (left) LP.instances.forEach(function (p) { p.linger(); });      // one may be waiting for room
+      wake(); if (left) roomMade();
     }, { rootMargin: '80px' }); io.observe(canvas);
   }
   // drawing keeps canvas and button in place; so does this while paused, when only the button is seen
