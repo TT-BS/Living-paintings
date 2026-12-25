@@ -293,6 +293,215 @@ class Bundle(unittest.TestCase):
         self.assertEqual(pages[1].count("<script"), pages[1].count("<script src="))
 
 
+def _cells(lo, hi, colour, light=None, mat=False):
+    """Evidence cells of one plain material in the ring lo..hi round the work (work coordinates, the work is -1..1),
+    as rectify hands them to _light_colour; light(uv) scales them."""
+    t = np.linspace(-hi, hi, 19)
+    uv = np.array([(u, v) for u in t for v in t if lo <= max(abs(u), abs(v))])
+    side = np.where(np.abs(uv[:, 1]) >= np.abs(uv[:, 0]), np.where(uv[:, 1] < 0, 0, 2), np.where(uv[:, 0] > 0, 1, 3))
+    lit = np.ones(len(uv)) if light is None else light(uv)
+    return {"uv": uv, "rgb": np.asarray(colour, float)[None] * lit[:, None], "side": side,
+            "clip": np.zeros(len(uv), bool), "mat": mat}
+
+
+def _painting(h, w, seed=3):
+    """A plain synthetic painting: soft dark and mid-tone colours, and a pale blue and a pale cream patch."""
+    rng = np.random.default_rng(seed)
+    a = np.stack([ndi.gaussian_filter(rng.standard_normal((h, w)), 18) for _ in range(3)], -1)
+    a = 0.38 + 0.12 * a / a.std()
+    y, x = np.mgrid[0:h, 0:w]
+    for cy, cx, colour in ((0.3, 0.3, (0.74, 0.84, 0.95)), (0.65, 0.7, (0.93, 0.90, 0.80))):
+        t = np.exp(-(((y - cy * h) ** 2 + (x - cx * w) ** 2) / (0.12 * h) ** 2) ** 2)[..., None]
+        a = a * (1 - t) + t * np.array(colour)
+    return np.clip(a, 0.12, 0.97)
+
+
+def _shot(folder, wall, rings, art, light=None, phone=False):
+    """A photo (640 x 480) of art on a plain wall inside rings of flat colour [(sRGB, width px), ...], outermost
+    first, seen a little from the side; light(x, y) scales it, x and y running 0..1 over the wall."""
+    H, W = 480, 640
+    flat = np.empty((H, W, 3))
+    flat[:] = wall
+    h, w = art.shape[:2]
+    y, x, d = (H - h) // 2, (W - w) // 2, sum(r[1] for r in rings)
+    for colour, width in rings:
+        flat[y - d:y + h + d, x - d:x + w + d] = colour
+        d -= width
+    flat[y:y + h, x:x + w] = art
+    lin = photo._lin_f(flat)
+    if light is not None:
+        gy, gx = np.mgrid[0:H, 0:W]
+        lin = lin * np.broadcast_to(light(gx / W, gy / H), (H, W))[..., None]
+    flat = np.clip(photo._srgb_f(np.clip(ndi.gaussian_filter(lin, (0.6, 0.6, 0)), 0, 1)), 0, 1)
+    flat = np.uint8(np.round(255 * flat + np.random.default_rng(1).normal(0, 0.8, flat.shape)).clip(0, 255))
+    see = photo._hom(np.array([[12, 8], [W - 4, -6], [W - 22, H + 10], [-6, H - 4]], float),
+                     np.array([[0, 0], [W, 0], [W, H], [0, H]], float))
+    pic = Image.fromarray(flat).transform((W, H), Image.PERSPECTIVE, tuple((see / see[2, 2]).ravel()[:8]),
+                                          Image.BICUBIC, fillcolor=tuple(int(round(255 * c)) for c in wall))
+    path, exif = os.path.join(folder, "photo.png"), Image.Exif()
+    if phone:
+        exif[0x8769] = {0xA405: 26}
+    pic.save(path, exif=exif)
+    return path
+
+
+class PhotoLight(unittest.TestCase):
+    """A margin or mat is believed about light, colour and whiteness only as far as the wall round the work agrees."""
+    WHITE, WALL, CREAM = np.array([0.86, 0.86, 0.85]), np.array([0.80, 0.80, 0.79]), np.array([0.85, 0.77, 0.57])
+    LAMP = np.array([1.27, 0.96, 0.56])            # a warm lamp the white balance left in
+    GRID = np.array([(u, v) for u in np.linspace(-0.96, 0.96, 24) for v in np.linspace(-0.96, 0.96, 24)])
+
+    def _decide(self, margin, wall=None, kind="margin", **kw):
+        said = []
+        out = photo._light_colour(margin, kind, self.GRID, "auto", "auto", False, True, said.append, wall, **kw)
+        return out + (said,)
+
+    def _rectify(self, *shot, **kw):
+        with tempfile.TemporaryDirectory() as folder:
+            return photo.rectify(_shot(folder, *shot, **kw), None)
+
+    def test_a_tint_the_wall_does_not_share_is_not_a_cast(self):
+        # a cream mat on a white wall under neutral light: nothing to remove, and it is said
+        _, gains, _, _, crep, said = self._decide(_cells(0.85, 0.98, self.CREAM, mat=True), _cells(1.1, 1.5, self.WALL))
+        self.assertIsNone(gains)
+        self.assertIn("tint", crep["why"])
+        self.assertTrue(any("tinted" in w for w in said))
+        # a white mat and a white wall under a warm lamp: the cast is removed as before
+        _, lamp, _, _, _, _ = self._decide(_cells(0.85, 0.98, self.WHITE * self.LAMP, mat=True),
+                                           _cells(1.1, 1.5, self.WALL * self.LAMP))
+        self.assertGreater(lamp[2], 1.5)
+        self.assertLess(lamp[0], 0.8)
+        # the cream mat under that lamp: only the cast the wall shares goes
+        _, both, _, _, _, said = self._decide(_cells(0.85, 0.98, self.CREAM * self.LAMP, mat=True),
+                                              _cells(1.1, 1.5, self.WALL * self.LAMP))
+        np.testing.assert_allclose(both, lamp, rtol=0.03)
+        self.assertTrue(any("only the cast the two share" in w for w in said))
+        # with no wall to ask, a mat alone is still used, and that is said; a sheet's own margin is white paper
+        _, alone, _, _, _, said = self._decide(_cells(0.85, 0.98, self.WHITE * self.LAMP, mat=True))
+        np.testing.assert_allclose(alone, lamp, rtol=0.03)
+        self.assertTrue(any("mat alone" in w for w in said))
+        _, paper, _, _, _, said = self._decide(_cells(0.85, 0.98, self.WHITE * self.LAMP))
+        np.testing.assert_allclose(paper, lamp, rtol=0.03)
+        self.assertEqual([w for w in said if "alone" in w], [])
+
+    def test_no_paint_is_whiter_than_white(self):
+        # a cream mat with no wall to ask: taking its tint out would push the pale blue passage past white
+        blue = np.tile(photo._lin_f(np.array([[0.80, 0.88, 0.97]])), (50, 1))
+        dark = np.tile([[0.10, 0.12, 0.08]], (950, 1))
+        field, gains, expo, lrep, crep, said = self._decide(
+            _cells(0.85, 0.98, self.CREAM, mat=True), paint=lambda field: np.r_[blue, dark])
+        self.assertIsNone(gains)
+        self.assertEqual(crep["gains"], [1.0, 1.0, 1.0])
+        self.assertIn("past white", crep["why"])
+        self.assertEqual(len(said), 1)                          # and nothing about a cast that was not removed
+        _, gains, _, _, _, _ = self._decide(_cells(0.85, 0.98, self.CREAM, mat=True), paint=lambda field: dark)
+        self.assertIsNotNone(gains)                             # no light colours to check it by
+
+    def test_a_gradient_the_wall_does_not_share_is_the_works_own(self):
+        fade = lambda uv: 1.0 - 0.15 * (uv[:, 1] + 1.0)          # 30% darker towards the bottom
+        field, _, _, lrep, _, said = self._decide(_cells(0.85, 0.98, self.WHITE, fade), _cells(1.1, 1.5, self.WALL))
+        self.assertIsNone(field)
+        self.assertTrue(lrep.get("own_tones"))
+        self.assertTrue(any("own tones" in w for w in said))
+        field, _, _, lrep, _, _ = self._decide(_cells(0.85, 0.98, self.WHITE, fade), _cells(1.1, 1.5, self.WALL, fade))
+        self.assertIsNotNone(field)                             # the wall fades with it: a lamp, evened out
+        self.assertLess(lrep["variation_after"], 0.02)
+        # planks are no witness: their tones differ from one to the next
+        planks = lambda uv: np.where(np.floor(uv[:, 1] / 0.4) % 3 == 0, 1.2, 1.0) * (1.0 + 0.03 * np.sin(97 * uv[:, 1]))
+        planks = _cells(1.1, 1.5, self.WALL, planks)
+        field, _, _, lrep, _, said = self._decide(_cells(0.85, 0.98, self.WHITE, fade), planks)
+        self.assertIsNotNone(field, lrep.get("why"))
+        self.assertEqual(said, [])
+        # a wall that shows on three sides only is not asked about the fourth, where its light is a guess
+        lamp = lambda uv: 1.0 / (1.0 + 0.25 * (uv[:, 0] - 0.4) ** 2 + 0.6 * np.clip(uv[:, 1] - 0.3, 0, None) ** 2)
+        wall = _cells(1.1, 1.5, self.WALL, lamp)
+        k = wall["side"] != 2
+        wall = dict(wall, uv=wall["uv"][k], rgb=wall["rgb"][k], side=wall["side"][k], clip=wall["clip"][k])
+        field, _, _, lrep, _, _ = self._decide(_cells(0.85, 0.98, self.WHITE, lamp), wall)
+        self.assertIsNotNone(field, lrep.get("why"))
+
+    def test_a_mat_is_made_paper_white_only_if_something_says_it_is_white(self):
+        grey = np.array([0.39, 0.39, 0.39])
+        for wall in (_cells(1.1, 1.5, self.WALL), _cells(1.1, 1.5, [0.03, 0.04, 0.09]), None):
+            _, _, expo, lrep, _, _ = self._decide(_cells(0.85, 0.98, grey, mat=True), wall)
+            self.assertIsNone(expo)                             # a lighter wall, a darker wall, no wall
+            self.assertIn("exposure_why", lrep)
+        dim = 0.6                              # a white mat and a white or light grey wall in a dark photo
+        for wall in (self.WALL, 0.7 * self.WALL):
+            _, _, expo, _, _, said = self._decide(_cells(0.85, 0.98, self.WHITE * dim, mat=True),
+                                                  _cells(1.1, 1.5, wall * dim))
+            self.assertAlmostEqual(expo, photo.PAPER_WHITE / float(self.WHITE * dim @ photo.LUM), delta=0.02)
+            self.assertEqual(said, [])
+        # under a lamp the mat alone comes back to where its brightest channel stood, no further
+        _, _, expo, _, _, _ = self._decide(_cells(0.85, 0.98, self.WHITE * self.LAMP * 0.68, mat=True))
+        self.assertAlmostEqual(expo, 1.27 / float(self.LAMP @ photo.LUM), delta=0.03)
+        # a sheet's own paper margin is taken as white paper, as before
+        _, _, expo, _, _, _ = self._decide(_cells(0.85, 0.98, self.WHITE * dim))
+        self.assertGreater(expo, 1.5)
+
+    def test_a_hard_shadow_is_refused_not_half_corrected(self):
+        band = lambda uv: np.where(np.abs(uv[:, 0] + 0.6 * uv[:, 1] - 0.3) < 0.25, 0.7, 1.0)     # crisp, diagonal
+        field, _, _, lrep, _, said = self._decide(_cells(0.85, 0.98, self.WHITE, band))
+        self.assertIsNone(field)
+        self.assertIn("cannot follow", lrep["why"])
+        self.assertTrue(any("hard edge" in w for w in said))
+
+    def test_a_soft_shadow_over_part_of_the_sheet_is_followed(self):
+        # the photographer's own shadow over the lower part, its edge soft: a robust cubic sets every shaded cell
+        # aside, and the field it leaves is one the work never had
+        shade = lambda uv: 1.0 - 0.28 / (1.0 + np.exp(-(uv[:, 1] - 0.25 + 0.2 * uv[:, 0]) / 0.07))
+        field, _, _, lrep, _, said = self._decide(_cells(0.75, 0.98, self.WHITE, shade))
+        self.assertIsNotNone(field, lrep.get("why"))
+        self.assertEqual(said, [])
+        left = np.log(shade(self.GRID)) - field[0](self.GRID)
+        self.assertLess(np.ptp(np.percentile(left, [2, 98])), 0.16)      # of 0.33; 0.21 with the shaded cells set aside
+
+    def test_what_lies_along_the_work_is_no_hard_shadow(self):
+        # wall evidence with more than a tenth of it off the field, all of it beside the work: the sheet's own margin
+        # outside a boundary drawn too tight (all round), or a white desk below it (one side). A lamp's fall-off is
+        # still evened out from the rest.
+        lamp = lambda uv: 1.0 - 0.15 * uv[:, 0]
+        rim = lambda uv: lamp(uv) * np.where(np.abs(uv).max(1) < 1.14, 1.2, 1.0)
+        desk = lambda uv: lamp(uv) * np.where(uv[:, 1] > 1.35, 1.25, 1.0)
+        for light in (rim, desk):
+            cells = _cells(1.05, 1.6, self.WALL, light)
+            self.assertGreater((light(cells["uv"]) / lamp(cells["uv"]) > 1.1).mean(), 0.1)
+            field, _, _, lrep, _, said = self._decide(cells, kind="surround")
+            self.assertIsNotNone(field, lrep.get("why"))
+            self.assertEqual(said, [])
+            across = field[0](np.array([[-0.9, 0.0], [0.9, 0.0]]))
+            self.assertAlmostEqual(float(across[0] - across[1]), np.log(1.135 / 0.865), delta=0.03)
+
+    def test_light_wood_is_not_paper_and_a_black_frame_is_one_frame(self):
+        wood, wall = photo._lin_f(np.array([0.80, 0.66, 0.48])), photo._lin_f(np.array([0.905, 0.902, 0.893]))
+        lab = lambda c: io.rgb_to_lab(photo._srgb_f(c).reshape(1, 1, 3).astype(np.float32))[0, 0] * 100
+        self.assertTrue(photo._papery(lab(wood), wood))                      # alone it could be paper under a lamp
+        self.assertFalse(photo._papery(lab(wood), wood, wall))               # beside a white wall it is wood
+        self.assertTrue(photo._papery(lab(wood), wood, wall * [0.03, 0.04, 0.1]))   # a navy wall says nothing
+        cream = photo._lin_f(np.array([0.93, 0.89, 0.78]))
+        self.assertTrue(photo._papery(lab(cream), cream, wall))
+        # the sides of a thin black frame under a warm lamp, as an 8-bit photo holds them
+        self.assertTrue(photo._same_material(np.array([0.0108, 0.0081, 0.0046]), np.array([0.0071, 0.0048, 0.0024])))
+        self.assertFalse(photo._same_material(np.array([0.40, 0.25, 0.14]), np.array([0.40, 0.30, 0.20])))
+
+    def test_a_light_wood_frame_is_removed_and_never_the_white_reference(self):
+        code, rep = self._rectify((0.905, 0.902, 0.893), [((0.80, 0.66, 0.48), 18)], _painting(260, 360))
+        self.assertEqual(code, 0)
+        self.assertTrue(rep["frame"]["removed"])
+        self.assertFalse(rep["color"]["applied"])
+
+    def test_a_plain_border_in_a_whole_camera_frame_is_not_the_works_paper(self):
+        # a painting whose edges fade into the wall, under a lamp: not found, so the photo is left alone and says why
+        wall, fade = (0.905, 0.902, 0.893), np.zeros((400, 560))
+        fade[70:-70, 70:-70] = 1
+        fade = ndi.gaussian_filter(fade, 14)[..., None]
+        code, rep = self._rectify(wall, [], _painting(400, 560) * fade + np.array(wall) * (1 - fade),
+                                  light=lambda x, y: 0.95 - 0.35 * x, phone=True)
+        self.assertEqual(code, 4)
+        self.assertFalse(rep["color"]["applied"] or rep["light"]["applied"])
+        self.assertTrue(any("plain border" in w for w in rep["warnings"]), rep["warnings"])
+
+
 class Photo(unittest.TestCase):
     def test_spline_in_bands_equals_the_whole(self):
         plane = np.random.default_rng(5).random((130, 210)).astype(np.float32)
