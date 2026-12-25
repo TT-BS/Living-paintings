@@ -328,7 +328,54 @@ def soften(rgb, mask, feather=1.0, radius=None):
     core = io.erode(mask, r + 1)
     a = np.where(grow, a, 0.0)
     a = np.where(core, 1.0, a)
-    return a.astype(np.float32)
+    return _fading_edge(rgb, mask, a.astype(np.float32), r)
+
+
+def _fading_edge(rgb, mask, a, r):
+    """Follow an edge that fades out farther than the feather reaches (a wet wash, a soft shadow).
+
+    The feather stops r + 1 px outside the mask. Paint that fades on beyond it stays on the plate as a pale
+    outline while the layer leaves with a cut edge. So outside the mask each pixel is placed on the line from the
+    bare ground farther out to the solid paint inside; how far it has moved toward the paint is its coverage.
+    Nothing changes unless at least half of the outline still shows paint beyond the feather: a crisp edge keeps
+    exactly the alpha it had. Coverage must also exceed what the ground's own grain reads as, and it can only fall with
+    distance from the mask, so a neighbour of like colour a few px away is not taken along.
+    """
+    R = 8 * r
+    at = io.support(mask, 3 * R)
+    m, P, a_in = mask[at], np.asarray(rgb[at], np.float32), a[at]
+    dout = ndi.distance_transform_edt(~m)
+    core = ndi.distance_transform_edt(m) > r + 1
+    far = (dout > R) & (dout <= R + 2 * r + 3)
+    band = (dout > 0) & (dout <= R)
+    if not core.any() or not far.any() or not band.any():
+        return a
+
+    def spread(v, w):                     # normalised twice-box average of v where w, reaching 2R
+        return io.box(io.box(v * w[..., None] if v.ndim == 3 else v * w, R), R)
+    wf, wc = far.astype(np.float32), core.astype(np.float32)
+    nf, nc = np.maximum(spread(wf, 1.0), 1e-6), np.maximum(spread(wc, 1.0), 1e-6)
+    seen = (nf > 1e-4) & (nc > 1e-4)
+    B = spread(P, wf) / nf[..., None]
+    F = spread(P, wc) / nc[..., None]
+    F -= B
+    t = ((P - B) * F).sum(-1) / np.maximum((F * F).sum(-1), 1e-4)
+    del B, F, P
+    t = io.gaussian(np.where(seen, np.clip(t, -1, 1), 0), 1.0)       # a fade is smooth; much of the grain is not
+    # The same measure on the bare ground itself says how much of it is only grain (or a neighbour: then it is large)
+    noise = 2.5 * np.sqrt(np.maximum(spread(t * t, wf) / nf, 0)) + 0.01
+    seen &= band
+    tail = np.where(seen, np.clip(t, 0, 1) * io.smoothstep(1.0, 1.5, t / noise), 0).astype(np.float32)
+    beyond = seen & (dout > r + 1) & (dout <= r + 3)
+    if not beyond.any() or np.median(tail[beyond]) < 0.05:
+        return a
+    # only falling with distance from the mask: what rises again farther out is something else
+    limit, grown = np.maximum(tail, m), m.astype(np.float32)
+    for _ in range(R + 1):
+        grown = np.minimum(limit, ndi.maximum_filter(grown, size=3))
+    out = a.copy()
+    out[at] = np.where(band, np.maximum(a_in, grown), a_in)
+    return out
 
 
 def shade_match(rgb, samples, tolerance=0.20):

@@ -148,6 +148,23 @@ class Selection(unittest.TestCase):
             self.assertLess((a[away] > 0.004).mean(), 0.05 if grain else 1e-9)      # it was 0.40 on the grain
             self.assertLess(a[away].mean(), 0.001)
 
+    def test_a_feather_follows_a_fading_edge_and_leaves_a_crisp_one(self):
+        y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+        disc = (np.hypot(x - 80, y - 60) < 32).astype(np.float32)
+        ground, paint = self._ground((0.92, 0.9, 0.84), 0.012, 4), self._ground((0.6, 0.22, 0.36), 0.03, 5)
+        for blur, fades in ((5.0, True), (0.6, False)):
+            truth = ndi.gaussian_filter(disc, blur)
+            img = paint * truth[..., None] + ground * (1 - truth[..., None])
+            a = segment.soften(img, truth > 0.5, 1.0)
+            out = ndi.distance_transform_edt(truth <= 0.5)
+            ring = (out > 5) & (out <= 7)                # beyond what a feather of 1 reaches (3 px)
+            if fades:
+                self.assertGreater(truth[ring].mean(), 0.1)
+                self.assertLess(np.abs(a - truth)[ring].mean(), 0.05)
+                self.assertEqual(float(a[out > 17].max()), 0.0)
+            else:
+                self.assertEqual(float(a[out > 3].max()), 0.0)
+
 
 class Watermark(unittest.TestCase):
     def test_median_on_tiles_equals_the_plain_filter(self):

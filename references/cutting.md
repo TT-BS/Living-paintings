@@ -49,7 +49,7 @@ Per layer:
 - `parts`: one or more selections, united.
 - `minus`: selections to subtract (a window in a wall, a face excluded from a colour key).
 - `protect`: geometric regions owned by another surface or occluder rather than this layer. They force alpha to zero after growth and softening and are excluded from the fill hole. This is an extraction constraint, not a runtime attachment or motion lock.
-- `feather` (default 1.0): softness of the edge in px. Raise to 2 for soft washes, 0 for hard-edged or already-soft keyed selections.
+- `feather` (default 1.0): softness of the edge in px. Raise to 2 for soft washes, 0 for hard-edged or already-soft keyed selections. Where the paint fades out farther than the feather reaches along most of the outline (a wet wash, a soft shadow), `snap`, `wand` and `grow` follow it out to the bare ground by themselves, up to 16 px at feather 1 and 32 px at feather 2, so no pale outline stays on the plate; a crisp edge keeps exactly the feather. `feather: 0` turns this off.
 - `grow`: px to expand (positive) or shrink the selection.
 - `min_area` (default 24): specks smaller than this are dropped.
 - `fill`: how to repaint behind it (section 4).
