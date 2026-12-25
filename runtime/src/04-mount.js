@@ -298,10 +298,13 @@ LP.mount = function (target, scene, opts) {
   function wanted() { return parked && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed; }
   function linger() {
     if (!wanted() || lingering) return;
+    var r = canvas.getBoundingClientRect(), t = performance.now();
     lingering = setTimeout(function () {
       lingering = 0; if (!wanted()) return;
-      // a busy page may run this before it hears that the picture has left
-      var r = canvas.getBoundingClientRect(); if (r.bottom < -80 || r.top > window.innerHeight + 80) return linger();
+      // Not yet while the page is flung past faster than a screen and a half a second: on a slow machine each picture built holds the page up long
+      // enough for the next one to have lingered. Nor when it has left already, which a busy page hears later than this.
+      var q = canvas.getBoundingClientRect(), H = window.innerHeight, speed = Math.hypot(q.left - r.left, q.top - r.top) / H / (performance.now() - t) * 1000;
+      if (speed > 1.5 || q.bottom < -80 || q.top > H + 80) return linger();
       unpark(); wake();
     }, LP.LINGER);
   }
