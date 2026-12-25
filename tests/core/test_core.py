@@ -268,6 +268,28 @@ class PhotoBoundary(unittest.TestCase):
         self.assertQuad(bowed[0]["quad"], np.c_[photo._distort(q[:, 0], q[:, 1], k, c, R)])
         self.assertGreater(bowed[0]["support"], 0.95)
 
+    def test_corners_drawn_from_two_things_are_not_real(self):
+        rgb = self.scene(0.45, (self.SHEET, 0.9), (self.PAINTED, self.PAINT))
+        self.assertEqual(photo._refine(rgb, self.SHEET, 5.0)["corners"], [True] * 4)
+        self.assertEqual(photo._refine(rgb, self.PAINTED, 5.0)["corners"], [True] * 4)
+        # the sheet's top and sides with the painted area's lower edge drawn out to them
+        mixed = [self.SHEET[0], self.SHEET[1], [641, 465.5], [141, 445.5]]
+        self.assertEqual(photo._refine(rgb, mixed, 5.0)["corners"], [True, True, False, False])
+
+    def test_a_work_cut_off_by_the_photo(self):
+        whole = [[150, 90], [660, 70], [690, 700], [140, 680]]              # the picture ends at 600
+        inside = [[195, 130], [618, 113], [640, 547], [188, 562]]
+        # on a sheet the painted area is not the work, and the sheet is not all there
+        found = self.find(self.scene(0.6, (whole, 0.9), (inside, self.PAINT)))
+        self.assertEqual(found[0]["cut_off"], ["bottom"])
+        self.assertLess(found[0]["conf"], photo.MIN_CONF)
+        self.assertQuad(found[1]["quad"], inside)
+        # in a frame the picture is, whatever is missing of the frame
+        best = self.find(self.scene(0.6, (whole, (0.25, 0.15, 0.08)), (inside, self.PAINT)))[0]
+        self.assertEqual(best["frame_cut"], ["bottom"])
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], inside)
+
     def test_a_vision_quad_near_the_truth_is_taken(self):
         rgb = self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1)
         for off in (0.0, 4.0):

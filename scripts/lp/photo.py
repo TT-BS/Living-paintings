@@ -7,10 +7,10 @@ finds the painting in the photo and undoes only what the photo did to it:
   boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges at two scales,
                convex quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to
                sub-pixel edge points along each side, following a gentle lens bow. Of the credible ones the outermost
-               whose edges reach its corners is the object. A frame, and a mat inside it, is a band of material that
-               goes all round and ends at a straight edge; with --frame auto the painted surface inside is kept. A
-               light, near-neutral band at the outer edge is the sheet's own paper margin and stays, as part of the
-               work.
+               whose edges end at its corners is the object; a sheet that runs out of the photo is reported, not
+               cropped to its painted area. A frame, and a mat inside it, is a band of material that goes all round
+               and ends at a straight edge; with --frame auto the painted surface inside is kept. A light, near-neutral
+               band at the outer edge is the sheet's own paper margin and stays, as part of the work.
   lens         one radial coefficient, kept only when it clearly straightens the sides.
   perspective  the rectangle's real proportions from the camera's 35 mm-equivalent focal length (EXIF), else the
                focal length its two vanishing points give, else a phone's 26 mm (Zhang & He's whiteboard method);
@@ -44,6 +44,7 @@ from scipy import ndimage as ndi
 from . import imgops as io
 
 DETECT = 1000          # longer side (px) of the copy the boundary is searched on
+RUNS_ON = 0.7          # share of the places just past a corner where a side's edge is still found: it runs on
 COARSE = 3.0           # scale (px there) of the second, coarser look for edges that fine texture or a smear hides
 WORK = 1600            # prepare's default cap: blur and size warnings are judged at this working size
 FILM_DIAG = 43.2666    # mm: the 36 x 24 mm frame that 35 mm-equivalent focal lengths refer to (by its diagonal)
@@ -287,6 +288,17 @@ def _inside(q, outer, margin=0.0):
         if (d < margin).any():
             return False
     return True
+
+
+def _rim(w, h):
+    """Width (px) of the strip along the photo's border in which a corner does not count as seen."""
+    return max(4.0, 0.003 * min(w, h))
+
+
+def _off(a, b, p):
+    """Signed distances of the points p from the line through a and b."""
+    e = (b - a) / max(1e-9, float(np.linalg.norm(b - a)))
+    return (np.asarray(p, float) - a) @ np.array([e[1], -e[0]])
 
 
 def _sides(q):
@@ -782,15 +794,70 @@ def _side(img, a, b, ctr, win, passes=2):
             sq = max(0.15, 1.4826 * float(np.median(np.abs(rq))))
             wq = np.where(np.abs(rq) < 4.685 * sq, (1 - (rq / (4.685 * sq)) ** 2) ** 2, 0.0)
         inq = np.abs(rq) < max(0.8, 3 * sq)
-        if abs(cq[2]) <= 0.02 * L and sq < 0.8 * s and inq.sum() >= 0.8 * inl.sum():
+        bowed = abs(cq[2]) <= 0.02 * L and sq < 0.8 * s and inq.sum() >= 0.8 * inl.sum()
+        if bowed:
             curve = cq if it < passes - 1 else None
             inl, r = inq, rq
+        # the edge's course, to look for it past its ends later (_runs): its line and its bow over the side, and how
+        # strong it is along the side
+        res["course"] = {"start": a, "along": d, "across": n, "line": line, "bow": cq if bowed else None,
+                         "middle": float(ts.mean()), "half": 0.5 * float(ts[-1] - ts[0]), "length": L,
+                         "strength": float(np.median(strength[valid]))}
         res.update(pts=pts[inl], line=line, support=float(inl.sum()) / m_eff, contrast=cn,
                    resid=float(np.sqrt(np.mean(r[inl] ** 2))) if inl.any() else None, tpos=ts[valid][inl] / L)
         res["ends"] = ends
         res["normal"], res["axis"] = n, v / cn       # for the edge width, measured later at working size
         it += 1
     return res
+
+
+def _held(img, sd, t):
+    """Share (0..1) of the places at distances t (px) from a side's start, along its course and past its ends too,
+    where the side's edge is there; None when fewer than half of them are in the photo or the side has no edge."""
+    co = sd.get("course")
+    if co is None:
+        return None
+    h, w = img.shape[:2]
+    nl, cl = co["line"]
+    p = co["start"] + t[:, None] * co["along"]
+    p = p - (p @ nl + cl)[:, None] * nl
+    if co["bow"] is not None:
+        u = (t - co["middle"]) / max(1e-9, co["half"])
+        p = p + (co["bow"] @ np.stack([np.ones(len(t)), u, u * u]))[:, None] * co["across"]
+    ss = np.arange(-3.0, 3.25, 0.5)
+    P = p[:, None, None, :] + ss[None, :, None, None] * co["across"] + \
+        np.array([-1.0, 0.0, 1.0])[None, None, :, None] * co["along"]
+    ok = ((P > 0) & (P < np.array([w, h]))).all((1, 2, 3))
+    if ok.sum() < 0.5 * len(t):
+        return None
+    der = np.gradient(_sample(img, P[..., 0], P[..., 1]).mean(2) @ sd["axis"], 0.5, axis=1)
+    der = ((np.roll(der, 1, 1) + 2 * der + np.roll(der, -1, 1)) / 4)[:, 1:-1]
+    j = np.argmax(der, 1)
+    there = (der[np.arange(len(t)), j] > 0.5 * co["strength"]) & (np.abs(ss[1:-1][j]) <= 2.0)
+    return float(there[ok].mean())
+
+
+def _runs(img, sd, corner, end):
+    """How much (0..1) of the edge of a side is there just beyond one of its corners, just short of it, and all the way
+    from it to the photo's border (1 for a corner that is as good as on the border). An edge that runs on past the
+    corner belongs to something longer than the side; one that stops before the corner was drawn out to it. end is 0
+    for the corner the side starts at, 1 for the one it ends at. None where the photo does not tell."""
+    co = sd.get("course")
+    if co is None:
+        return None, None, None
+    h, w = img.shape[:2]
+    sign, L = 1.0 if end else -1.0, co["length"]
+    at = float((np.asarray(corner, float) - co["start"]) @ co["along"])
+    room = min((size - 4 - c) / e if e > 1e-9 else (4 - c) / e if e < -1e-9 else math.inf
+               for c, e, size in zip(corner, sign * co["along"], (w, h)))
+    # a paper margin, a mat or a frame is seldom narrower than 5% of the side that crosses it: an outer edge runs on
+    # that far at least past the inner line it was joined to
+    near, first, last = max(3.0, 0.01 * L), 0.015 * L, min(0.05 * L, room)
+    past = _held(img, sd, at + sign * np.linspace(first, last, 12)) if last >= 0.03 * L else None
+    border = 1.0
+    if room >= 0.02 * L:
+        border = _held(img, sd, at + sign * np.linspace(first, room, 12 + int(room / max(4.0, 0.02 * L))))
+    return past, _held(img, sd, at - sign * np.linspace(near, near + 0.04 * L, 12)), border
 
 
 def _rise(prof, step):
@@ -841,10 +908,11 @@ def _side_widths(img, sides, scale, reach=12.0):
 
 
 def _refine(img, quad, win):
-    """Refine a quadrilateral on the full-resolution picture: four sides of sub-pixel edge points and their lines,
-    and which corners are real (an edge reaches the corner along at least one of its sides: not a point where the
-    lines of two different objects, a painting and its neighbour, happen to meet; one outside the photo is
-    unknown, None)."""
+    """Refine a quadrilateral on the full-resolution picture: four sides of sub-pixel edge points and their lines;
+    corners, which of the four are real (an edge reaches the corner along at least one of its sides: not a point where
+    the lines of two different objects, a painting and its neighbour, happen to meet; None for one that is out of the
+    photo or on its border, so not seen); open, whether two facing sides run on past the side between them and out of
+    the photo."""
     q = np.asarray(quad, float)
     ctr = q.mean(0)
     sides = [_side(img, q[s], q[(s + 1) % 4], ctr, win) for s in range(4)]
@@ -858,15 +926,37 @@ def _refine(img, quad, win):
         except np.linalg.LinAlgError:
             pass
     h, w = img.shape[:2]
-    corners = []
+    rim = _rim(w, h)
+    corners, beyond, out_of_photo = [], [], []      # per corner; the last two: of either side that meets there
     for s in range(4):
         x, y = out["quad"][s]
-        reach = [v for v in ((sides[s].get("ends") or [None, None])[0], (sides[s - 1].get("ends") or [None, None])[1])
+        before, after = sides[s - 1], sides[s]                  # the side that ends here, the one that starts here
+        reach = [v for v in ((after.get("ends") or [None, None])[0], (before.get("ends") or [None, None])[1])
                  if v is not None]
-        if not (-1 <= x <= w + 1 and -1 <= y <= h + 1):
-            corners.append(None)
+        # A real corner is where both edges end. Where one runs on past it and the other stops short of it, or
+        # both run on, two lines of different things were drawn out until they met: a sheet's edge and the edge of
+        # its painted area, a side and a line inside the painting, two lines of a tiled wall.
+        (b_past, b_near, b_border), (a_past, a_near, a_border) = (_runs(img, before, (x, y), 1),
+                                                                  _runs(img, after, (x, y), 0))
+        b_on, a_on, b_out, a_out = [v is not None and v >= RUNS_ON for v in (b_past, a_past, b_border, a_border)]
+        b_short, a_short = [v is not None and v <= 1 - RUNS_ON for v in (b_near, a_near)]
+        # too close to the photo's border to be sure that one runs on past the corner: it may if the other stops short
+        beyond.append((b_on or b_past is None and b_out and a_short, a_on or a_past is None and a_out and b_short))
+        out_of_photo.append((b_out, a_out))
+        if not (rim <= x <= w - rim and rim <= y <= h - rim):
+            # on the photo's border or outside it: not seen, unless an edge that stops short of it shows that the
+            # corner was made up
+            corners.append(False if b_short or a_short else None)
         else:
-            corners.append(bool(reach) and max(reach) >= 0.3)
+            corners.append(bool(reach) and max(reach) >= 0.3 and
+                           not (b_on and a_on or b_on and a_short or a_on and b_short))
+    out["open"] = False
+    for s in range(4):          # a side both of whose neighbours run on past it lies inside what they bound
+        e = (s + 1) % 4
+        if beyond[s][0] and beyond[e][1]:
+            corners[s], corners[e] = [None if v is None else False for v in (corners[s], corners[e])]
+            # and what they bound is cut off by the photo when they run on to its border
+            out["open"] |= out_of_photo[s][0] and out_of_photo[e][1]
     out["corners"] = corners
     return out
 
@@ -1675,6 +1765,32 @@ def _continues(small, q):
     return out
 
 
+def _cut_off(best, cands, small, sc):
+    """When best is only the inside of something that the photo cuts off: (that candidate, the names of the sides it
+    runs out of the photo on, whether the band between the two is paper), else None.
+
+    Such a sheet or frame shows three sides or two, and the rectangle inside it (the painted area, the picture) is
+    then the outermost with four. The open boundary lies round it like a margin or a frame does: at an even, small
+    distance on the sides it has, on its lines on the others (a table that runs out of the photo lies at no even
+    distance round the sheet on it)."""
+    q, size = best["quad"], math.sqrt(_area(best["quad"]))
+    for c in cands:
+        if not c.get("open") or c["area"] < 1.03 * best["area"] or not _inside(q, c["quad"], -0.01 * size):
+            continue
+        o = c["quad"]
+        gap = np.array([np.abs(_off(o[i], o[(i + 1) % 4], q[[i, (i + 1) % 4]])) for i in range(4)]) / size
+        away = [i for i in range(4) if gap[i].mean() > 0.01]        # gap: per side, at either end of it
+        if not 2 <= len(away) <= 3 or gap[away].max() > min(0.2, 2.5 * gap[away].min()):
+            continue
+        t = np.linspace(0.15, 0.85, 40)[:, None]
+        mid = np.concatenate([(o[i] + q[i]) / 2 + t * ((o[(i + 1) % 4] + q[(i + 1) % 4]) - (o[i] + q[i])) / 2
+                              for i in away]) * sc
+        L, a, b = np.median(io.rgb_to_lab(_sample(small, mid[:, :1], mid[:, 1:])), axis=(0, 1)) * 100
+        return (c, [name for i, name in enumerate(("top", "right", "bottom", "left")) if i not in away],
+                bool(L >= 62 and math.hypot(a, b) <= 40))           # light, near-neutral: as in _bands
+    return None
+
+
 def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     """Candidate boundaries, best first: (list, note about Vision)."""
     H, W = rgb.shape[:2]
@@ -1700,6 +1816,7 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         if not same:
             cands.append({"quad": ref["quad"], "ref": ref, "source": "vision", "vision": v["confidence"]})
     min_area = 0.05 if camera_photo else 0.10
+    full = np.array([[0, 0], [W, 0], [W, H], [0, H]], float)
 
     def judge(c):
         sup = c["ref"]["support"]
@@ -1721,7 +1838,14 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
                                                                                     for s in c["ref"]["sides"]]))]
         # a corner no edge reaches is where the lines of two objects cross (a painting's top edge running on to
         # its neighbour's side), not a corner of one
-        conf *= 0.7 ** sum(1 for v in c["ref"].get("corners", []) if v is False)
+        real, whole_edges = c["ref"]["corners"], conf
+        conf *= 0.7 ** real.count(False)
+        if real.count(True) < 3:
+            # one corner may be out of sight (cut off by the photo); with two unseen or made up, the side between
+            # them is no side of the work: it runs past the photo there, or is a line inside it
+            c["open"] = conf >= MIN_CONF and (None in real or not _inside(c["quad"], full, _rim(W, H))) or \
+                whole_edges >= MIN_CONF and c["ref"]["open"]
+            conf = min(conf, 0.49)
         if not _plausible(c["quad"], min_area, W, H):
             conf = 0.0
         c["conf"] = conf
@@ -1765,7 +1889,15 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         if any(c["reach"] >= 0.6 for c in pool):
             pool = [c for c in pool if c["reach"] >= 0.6]
         best = max(pool, key=lambda c: c["area"])
-        cands = [best] + [c for c in cands if c is not best]
+        rest = [c for c in cands if c is not best]
+        cands = [best] + rest
+        cut = _cut_off(best, rest, small, sc)
+        if cut and cut[2]:
+            # a sheet's paper margin is part of the work, so the work itself is cut off
+            cut[0]["cut_off"] = cut[1]
+            cands = [cut[0], best] + [c for c in rest if c is not cut[0]]
+        elif cut:
+            best["frame_cut"] = cut[1]      # a frame goes anyway: the picture inside it is all there
     return cands, note
 
 
@@ -1946,10 +2078,12 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     cands, vis_note = _boundary(photo, rgb, small, sc, maps, corners, cam["camera_photo"])
     if vis_note:
         rep["vision"] = vis_note
-    best = cands[0] if cands and cands[0]["conf"] >= MIN_CONF else None
+    lead = cands[0] if cands else {"conf": 0.0}
+    cut = lead.get("cut_off")          # found, but not to be cropped to
+    best = lead if lead["conf"] >= MIN_CONF else None
     flat = False
-    if best is not None and best["source"] != "given" and not cam["camera_photo"] and _square_on(best["quad"]):
-        flat, best = True, None
+    if (best or cut) and lead["source"] != "given" and not cam["camera_photo"] and _square_on(lead["quad"]):
+        flat, best, cut = True, None, None
     rep["alternatives"] = [{"corners": [[_r(x, 1), _r(y, 1)] for x, y in c["quad"]], "source": c["source"],
                             "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):4]]
     found = best
@@ -1994,11 +2128,12 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     small_lin = _lin_f(small).astype(np.float32)
     evid, kind = _evidence(bands, small_lin, maps[0], outer * sc, sc, whole)
     unsure = None
-    if whole and found is None and cam["camera_photo"]:
+    if whole and found is None:
         # a likely work inside the photo, not found surely enough to crop: then the even border is the wall, not the
         # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
-        unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
-        if unsure:
+        if cam["camera_photo"]:
+            unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
+        if unsure or cut:
             evid, kind = None, "none"
 
     # ---- 4. lens
@@ -2019,6 +2154,9 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if best["source"] is not None:
         rep["quad"] = {"corners": [[_r(x, 1), _r(y, 1)] for x, y in art_photo], "source": best["source"],
                        "confidence": _r(best["conf"])}
+        if best.get("frame_cut"):
+            warn("the frame or mat round the work is cut off by the photo at the %s; the picture inside it was taken. "
+                 "If that is only a part of the work, reshoot with all of it in view" % " and ".join(best["frame_cut"]))
         if best.get("blind_side"):
             warn("the %s edge of the work is not visible in the photo (glare, shadow or a background as light as "
                  "the paper); Apple Vision placed it. Check that side on the review sheet, or reshoot against a "
@@ -2126,12 +2264,21 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                            "--corners to crop it anyway")
         if whole and found is None:
             hint = ""
-            if unsure:
+            if cut:
+                hint = (" The work seems to be cut off by the photo: alternatives[0] is what shows of it, "
+                        "alternatives[1] the rectangle inside it.")
+                warn("the work seems to be cut off by the photo: its edges run on to the border of the photo past "
+                     "the %s of the rectangle inside them, so that rectangle is only a part of it (its painted area, "
+                     "or the picture in its mat). Reshoot with the whole work and a little wall or table round it, "
+                     "or pass the corners of the second of the alternatives if that part is what you want" %
+                     " and ".join(cut))
+            elif unsure:
                 hint = (" A likely boundary was found, but not surely enough to crop to: if alternatives[0] fits the "
                         "work, pass its corners.")
                 warn("the work's boundary was found only faintly, so nothing was corrected; check the first of the "
                      "alternatives and pass it as --corners if it fits")
-            for c in (cands[:3] if cam["camera_photo"] and not unsure else []):     # a flat picture's painted lines are no hint
+            # a flat picture's painted lines are no hint
+            for c in (cands[:3] if cam["camera_photo"] and not (unsure or cut) else []):
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
                 out_ = (q_[:, 0] < 2) | (q_[:, 0] > W - 2) | (q_[:, 1] < 2) | (q_[:, 1] > H - 2)
