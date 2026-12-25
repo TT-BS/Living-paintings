@@ -251,6 +251,14 @@ def key_tone(rgb, region, tone="dark", radius=10, gain=1.0, floor=0.04):
     if inside.size == 0:
         return np.zeros_like(L)
     span = np.percentile(inside, 99.0)
+    # A brushy ground departs from its own backdrop too: all over the region, a little. Thin things cover a small
+    # part of it, so the median is the ground's grain, and three times that is above nearly all of it (the 99.9th
+    # percentile on woven and brushed grounds). Left in, the grain is lifted as a faint veil that travels with the
+    # layer and makes the whole region a hole to repaint. Only when the grain is clearly below the strokes: a
+    # region that is mostly stroke has no such median, and keeps the plain floor. Flat art has no grain: unchanged.
+    grain = 3.0 * float(np.median(inside))
+    if grain < 0.25 * span:
+        floor = max(floor, grain)
     a = np.clip((diff - floor) / max(span * 0.6 - floor, 1e-3), 0, 1) * gain
     a = np.clip(a, 0, 1)
     a[~region] = 0

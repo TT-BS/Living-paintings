@@ -17,7 +17,7 @@ from . import imgops as io
 from . import inpaint, segment
 
 
-CUT_VERSION = 16     # ownership-preserving matte and immutable fill
+CUT_VERSION = 17     # a tone key leaves the grain of the ground
 _CONTEXT = {"plan_dir": None}     # set by build(), so mask parts resolve their image beside the plan
 
 

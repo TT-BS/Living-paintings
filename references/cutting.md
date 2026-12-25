@@ -94,7 +94,7 @@ Samples are colours `[r,g,b]` (0 to 255) or picture points `[x,y]` to sample fro
 { "poly": [...], "mode": "key", "tone": "dark", "radius": 10 }
 ```
 
-`radius` must exceed the half-width of the thickest stroke you want. `gain` strengthens a faint result; `"solid": 2` closes pinholes when the thing should be opaque.
+`radius` must exceed the half-width of the thickest stroke you want. `gain` strengthens a faint result; `"solid": 2` closes pinholes when the thing should be opaque. The grain of the ground (brushwork, paper tooth) is measured in the region and left behind, as long as the strokes are clearly stronger than it and cover the smaller part of the region; `floor` (default 0.04) raises that threshold by hand.
 
 **`matte`**: refine a colour or tone key into soft coverage using local foreground/background colour pairs from the observed picture. Use the same `like`/`unlike` or `tone` options as `key`; the geometric region is the maximum allowed support and must include the intended soft edge. `keep` and `drop` mark definite opaque foreground and background, respectively; `seed_width` defaults to 2 source px. `edge` (default 4 source px) bounds the local edge search; `residual` (default 0.035 normalized RGB RMS) limits colour-model mismatch. An unreliable fit retains its initial estimate: this is uncertainty, not a successful opacity measurement. The mode does not inspect the repainted plate, discover missing object parts, or resolve a fully translucent object without usable foreground samples. A colour-key score is not itself physical opacity.
 

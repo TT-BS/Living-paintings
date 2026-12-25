@@ -16,7 +16,7 @@ from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
 from lp import imgops as io  # noqa: E402
-from lp import bundle, inpaint, layers, photo, scenecheck, watermark  # noqa: E402
+from lp import bundle, inpaint, layers, photo, scenecheck, segment, watermark  # noqa: E402
 
 
 def _reference_dist(pad, cpad, half, ty, tx, sy, sx, offs):
@@ -124,6 +124,29 @@ class Cut(unittest.TestCase):
         self.assertEqual(cold, warm)
         self.assertIn("layer-blue.jpg", cold)
         self.assertLess(man["rest_error"]["mean"], 0.005)
+
+
+class Selection(unittest.TestCase):
+    """What a selector may lift: the thing and its real edge, not the grain of the ground beside it."""
+
+    @staticmethod
+    def _ground(base, grain, seed):
+        rng = np.random.default_rng(seed)
+        n = ndi.gaussian_filter(rng.standard_normal((120, 160)).astype(np.float32), (0.8, 4))
+        return np.clip(np.asarray(base, np.float32) + grain * (n / n.std())[..., None], 0, 1)
+
+    def test_a_tone_key_leaves_the_grain_of_the_ground(self):
+        region = np.ones((120, 160), bool)
+        line = np.zeros((120, 160), bool)
+        line[10:110, 79:82] = True
+        away = ~io.dilate(line, 4)
+        for grain in (0.03, 0.0):
+            img = self._ground((0.75, 0.8, 0.85), grain, 3)
+            img[line] = (0.15, 0.2, 0.1)
+            a = segment.key_tone(img, region, tone="dark", radius=6)
+            self.assertGreater(a[line].min(), 0.9)
+            self.assertLess((a[away] > 0.004).mean(), 0.05 if grain else 1e-9)      # it was 0.40 on the grain
+            self.assertLess(a[away].mean(), 0.001)
 
 
 class Watermark(unittest.TestCase):
