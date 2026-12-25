@@ -600,6 +600,89 @@ class PhotoBoundary(unittest.TestCase):
         self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
         self.assertQuad(best["quad"], inside)
 
+    def test_the_painted_area_of_a_sheet_is_not_the_work(self):
+        lower = [self.SHEET[0], self.SHEET[1], [641, 465.5], [141, 445.5]]      # its lower side on the painted area
+        for back, paper, texture in ((0.45, 0.9, 0.0), (0.62, 0.66, 0.1)):      # plain wall; faint on rough plaster
+            rgb = self.scene(back, (self.SHEET, paper), (self.PAINTED, self.PAINT), texture=texture)
+            small, sc = photo._small(rgb)
+            self.assertIsNone(photo._sheet_round(small, np.array(self.SHEET) * sc))
+            for quad, sides in ((self.PAINTED, [0, 1, 2, 3]), (lower, [2])):
+                inner, sheet = photo._sheet_round(small, np.array(quad) * sc)[:2]
+                self.assertEqual(inner, sides)
+                self.assertQuad(sheet / sc, self.SHEET, 4.0)
+            # found alone, the painted area gives way to the sheet round it
+            with mock.patch.object(photo, "_edge_quads", lambda *a, **k: [{"quad": np.array(self.PAINTED) * sc}]):
+                found = self.find(rgb)
+            self.assertGreaterEqual(found[0]["conf"], photo.MIN_CONF)
+            self.assertQuad(found[0]["quad"], self.SHEET)
+            self.assertQuad(found[1]["quad"], self.PAINTED)
+
+    def test_wall_round_a_work_is_no_margin(self):
+        shadow = ([[x + 25, y + 25] for x, y in self.SHEET], 0.55)              # hard, down to the right
+        beside = (([[20, 100], [110, 104], [104, 470], [14, 466]], (0.5, 0.2, 0.2)),
+                  ([[690, 132], [790, 136], [780, 506], [680, 502]], (0.2, 0.5, 0.2)))
+        canvas, sheet = ((self.SHEET, self.PAINT),), ((self.SHEET, 0.9), (self.PAINTED, self.PAINT))
+        frame = ((self.SHEET, (0.25, 0.15, 0.08)), (self.PAINTED, self.PAINT))
+        for shapes in ((shadow,) + canvas, (shadow,) + sheet, beside + canvas, beside + sheet, frame):
+            small, sc = photo._small(self.scene(0.85, *shapes))
+            self.assertIsNone(photo._sheet_round(small, np.array(self.SHEET) * sc))
+        inner, outline = photo._sheet_round(small, np.array(self.PAINTED) * sc)[:2]     # the picture in the frame
+        self.assertEqual(inner, [0, 1, 2, 3])
+        self.assertQuad(outline / sc, self.SHEET, 4.0)
+
+    def test_a_margin_whose_end_does_not_show(self):
+        # smeared sideways, on a wall nearly of the paper's colour: the sheet's top and bottom show, its sides do not
+        rgb = self.scene(0.80, (self.SHEET, 0.86), (self.PAINTED, self.PAINT))
+        small, sc = photo._small(ndi.uniform_filter1d(rgb, 31, axis=1))
+        sides = [[191.1, 111.6], [613, 128.5], [603.1, 498.5], [180, 481.6]]    # the sheet's lines, the painted area's
+        inner, sheet = photo._sheet_round(small, np.array(sides) * sc)[:2]
+        self.assertEqual(inner, [1, 3])
+        self.assertQuad(sheet / sc, self.SHEET, 8.0)
+        # with the margin inside one side only, the other three are doubted in a blurred photo and in no other
+        sides[2:] = [[604.3, 464.0], [181.0, 447.0]]
+        self.assertIsNone(photo._sheet_round(small, np.array(sides) * sc))
+        inner, sheet = photo._sheet_round(small, np.array(sides) * sc, blurred=True)[:2]
+        self.assertEqual(inner, [1, 2, 3])
+        self.assertQuad(sheet / sc, self.SHEET, 8.0)
+
+    def test_three_sides_on_the_painted_area_and_one_on_something_else(self):
+        P, S = np.array(self.PAINTED, float), np.array(self.SHEET, float)
+        line = lambda a, b: photo._fit_line(np.array([a, b]))
+
+        def under(top):             # the painted area's right, bottom and left lines under another top line
+            ls = [top, line(P[1], P[2]), line(P[2], P[3]), line(P[3], P[0])]
+            return np.array([photo._meet(ls[i - 1], ls[i]) for i in range(4)])
+        rail, edge = under(line(S[0] - [0, 60], S[1] - [0, 60])), under(line(S[0], S[1]))
+        bar = [rail[0] - [0, 6], rail[1] - [0, 6], rail[1], rail[0]]            # a dark rail on the wall over the sheet
+        rgb = self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), (bar, 0.2), texture=0.1)
+        small, sc = photo._small(rgb)
+        inner, _, _, whole = photo._sheet_round(small, rail * sc)               # no margin at the rail, in or out
+        self.assertEqual((inner, whole), ([1, 2, 3], False))
+        inner, sheet, _, whole = photo._sheet_round(small, edge * sc)           # under the sheet's own top edge
+        self.assertEqual((inner, whole), ([1, 2, 3], True))
+        self.assertQuad(sheet / sc, self.SHEET, 4.0)
+        with mock.patch.object(photo, "_edge_quads", lambda *a, **k: [{"quad": rail * sc}]):
+            found = self.find(rgb)
+        self.assertEqual(found[0]["margin"], ["right", "bottom", "left"])       # not taken, whatever its top is
+        self.assertLess(found[0]["conf"], photo.MIN_CONF)
+
+    def test_a_sheet_whose_edge_cannot_be_placed(self):
+        # paper on a rough wall of its own colour: where the smooth margin ends shows, but no edge to hold on to
+        rgb = self.scene(0.62, (self.SHEET, 0.62), (self.PAINTED, self.PAINT), texture=0.1)
+        found = self.find(rgb)
+        self.assertEqual(found[0]["margin"], ["top", "right", "bottom", "left"])
+        self.assertLess(found[0]["conf"], photo.MIN_CONF)
+        self.assertQuad(found[0]["quad"], self.SHEET, 4.0)
+        self.assertQuad(found[1]["quad"], self.PAINTED)
+        with tempfile.TemporaryDirectory() as tmp:          # the painted area is not cropped to, and it says why
+            path = os.path.join(tmp, "sheet.png")
+            Image.fromarray(rgb).save(path)
+            code, rep = photo.rectify(path, os.path.join(tmp, "out.png"))
+            self.assertEqual((code, rep["changed"], rep["quad"]["corners"]), (4, False, None))
+            self.assertEqual(os.listdir(tmp), ["sheet.png"])
+        self.assertIn("only a part of the work", " ".join(rep["warnings"]))
+        self.assertQuad(rep["alternatives"][1]["corners"], self.PAINTED)
+
     LEFT = [[90, 180], [380, 170], [385, 420], [95, 430]]
     RIGHT = [[430, 168], [720, 158], [725, 408], [435, 418]]         # its top and bottom in line with LEFT's
 
