@@ -309,6 +309,117 @@ class CommandLine(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_a_stopped_new_takes_back_what_it_made(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "mine.txt"), "w") as f:
+            f.write("mine")
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            p = self.held_new()
+            p.send_signal(sig)
+            out, err = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 128 + sig)
+            self.assertIn("stopped", json.loads(out)["error"])
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(os.listdir(self.job), ["mine.txt"])
+            self.assertTrue(self.free())             # the tool and what it had started are gone too
+
+    def test_a_killed_new_is_live_while_its_tool_runs_and_cleared_after(self):
+        p = self.held_new()
+        with open(os.path.join(self.job, "mine.txt"), "w") as f:
+            f.write("mine")
+        code, said, _ = self.run_(self.new("--as-is"))         # two at once: the second is refused
+        self.assertEqual((code, "right now" in said["error"]), (2, True))
+        p.kill()
+        p.wait()
+        code, said, _ = self.run_(self.new("--as-is"))         # its tool is still at work in there
+        self.assertEqual((code, "right now" in said["error"]), (2, True))
+        os.remove(self.hold)
+        end = time.time() + 30
+        while not self.free() and time.time() < end:
+            time.sleep(0.05)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "cut off" in said["warnings"][0]), (0, True))
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "mine.txt", "notes.md", "work"])
+
+    def test_an_old_claim_is_respected_until_it_is_idle(self):
+        hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
+        os.makedirs(os.path.join(hidden, "work"))
+        for p in ("notes.md", ".living-picture-new-abcd1234/work/picture.png"):
+            with open(os.path.join(self.job, p), "w", encoding="utf-8") as f:
+                f.write(OLD_CLAIM)
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 2)
+        for base, dirs, files in os.walk(self.job):
+            for n in dirs + files:
+                os.utime(os.path.join(base, n), (time.time() - 7200,) * 2)
+        with open(os.path.join(self.job, "notes.md"), "a", encoding="utf-8") as f:
+            f.write("a line of my own\n")
+        os.utime(os.path.join(self.job, "notes.md"), (time.time() - 7200,) * 2)
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes-unfinished.md", "notes.md", "work"])
+
+    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+        p = self.held_new()
+        p.kill()
+        p.wait()
+        os.remove(self.hold)
+        while not self.free():
+            time.sleep(0.05)
+        hidden = next(n for n in os.listdir(self.job) if n.startswith(".living-picture-new-"))
+        sha = "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2"          # of b"foobar"
+        with open(os.path.join(self.job, hidden, "moving.json"), "w") as f:
+            json.dump({"files": {"look.jpg": sha, "clean.png": sha}, "made_work": True}, f)
+        for n, text in (("look.jpg", "foobar"), ("clean.png", "changed since")):
+            with open(os.path.join(self.job, n), "w") as f:
+                f.write(text)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "already has clean.png" in said["error"]), (2, True))
+        self.assertEqual(os.listdir(self.job), ["clean.png"])
+
+    def test_a_tool_that_hangs_is_ended_and_named(self):
+        open(self.hold, "w").close()
+        code, said, _ = self.run_(self.new(), LIVING_PICTURE_STEP_MINUTES="0.02")
+        self.assertEqual((code, said["rectify"]["run"]), (0, "failed"))
+        self.assertIn("LIVING_PICTURE_STEP_MINUTES", said["rectify"]["detail"])
+
+    def test_new_does_not_write_over_files_that_are_there(self):
+        os.mkdir(self.job)
+        with open(os.path.join(self.job, "look.jpg"), "w") as f:
+            f.write("mine")
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, os.listdir(self.job)), (2, ["look.jpg"]))
+        with open(os.path.join(self.job, "look.jpg")) as f:
+            self.assertEqual(f.read(), "mine")
+
+    def test_a_size_change_is_refused_in_a_folder_with_brackets_too(self):
+        self.job = os.path.join(self.d, "job [1]")
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        with open(os.path.join(self.job, "plan.json"), "w") as f:
+            f.write("{}")
+        code, said, _ = self.run_(self.new("--reprepare", "--max", "16"))
+        self.assertEqual((code, "plan.json" in said["error"]), (2, True))
+
+    def test_bad_input_is_one_line_with_a_reason(self):
+        with open(self.pic, "rb") as f:
+            whole = f.read()
+        for name, data in (("empty.jpg", b""), ("a.pdf", b"%PDF-1.4"), ("page.png", b"<!DOCTYPE html><p>"), ("folder.png", None),
+                           ("cut.png", whole[:900])):
+            path = os.path.join(self.d, name)
+            if data is None:
+                os.mkdir(path)
+            else:
+                with open(path, "wb") as f:
+                    f.write(data)
+        said = {}
+        for name in ("empty.jpg", "a.pdf", "page.png", "folder.png", "cut.png", "我的 画.jpg"):
+            path = os.path.join(self.d, name)
+            code, o, err = self.run_([sys.executable, CLI, "new", path, "--job", self.job])
+            self.assertEqual((code, len(err.strip().splitlines()), os.path.exists(self.job)), (2, 1, False), name)
+            self.assertIn(path, o["error"])
+            said[name] = o["error"]
+        for name, word in (("empty.jpg", "0 bytes"), ("a.pdf", "PDF"), ("page.png", "web page"), ("folder.png", "folder"),
+                           ("cut.png", "damaged"), ("我的 画.jpg", "there is 我的 画.png")):
+            self.assertIn(word, said[name])
+
     def test_picture_tools_refuse_in_json(self):
         tool = [sys.executable, os.path.join(ROOT, "scripts", "picture.py")]
         out = os.path.join(self.d, "o.jpg")

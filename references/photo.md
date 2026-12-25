@@ -63,7 +63,7 @@ Found by independent reviewers on their own scenes and on fresh benchmark seeds;
 11. **Faded paint at a corner.** When the work's own paint fades into the wall at one corner, the right quad can be dropped for a wrong one that cuts the corner off. Check that corner.
 12. **Cut-off works.** When an inner line is taken for the missing side of a work cut off by the photo, there is no cut-off warning. A work touching the photo's edge always deserves a look at that side.
 13. **Capped output.** With the default cap (24-48 MP photos) strong edges get a faint dark halo and the far side of a steep view is a little softer than at `--max 0`; at `--max 0` a 48 MP photo with a large work can take about 19 s and 4 GB.
-14. **An interrupted `new`.** `new` has no timeout on its child tools, and killing it (not Ctrl-C) leaves a half-made job: a placeholder notes.md and a hidden `.living-picture-new-*` folder, and the next `new` is refused as "another `living-picture new` is preparing". Remove those two after checking that nothing else is running, then rerun.
+14. **An interrupted `new`.** However it ends (Ctrl-C, `kill`, a closed terminal, a crash, a power loss), run the same command again: what the stopped run left (a placeholder notes.md, a hidden `.living-picture-new-*` folder) is recognised and removed, and your own files in the folder stay. Two cases still need a look, and the message says so: a placeholder written by an older version less than an hour ago, and a job folder on a network disk without file locks; there, make sure that nothing else is running and delete that notes.md. A step that hangs is stopped after 30 minutes (`references/invocation.md`).
 
 ## The review sheet
 
