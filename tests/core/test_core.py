@@ -763,19 +763,58 @@ class PhotoBoundary(unittest.TestCase):
 
     def test_two_works_side_by_side(self):
         rgb = self.scene(0.8, (self.LEFT, (0.5, 0.2, 0.2)), (self.RIGHT, (0.2, 0.3, 0.5)))
+        both = [self.LEFT[0], self.RIGHT[1], self.RIGHT[2], self.LEFT[3]]
         found = self.find(rgb)
-        self.assertEqual(found[0]["several"], 2)
-        left, right = sorted((c["quad"] for c in found[:2]), key=lambda q: q[0, 0])
-        self.assertQuad(left, self.LEFT)
-        self.assertQuad(right, self.RIGHT)
-        with tempfile.TemporaryDirectory() as tmp:          # nothing is cropped or recoloured, and it says why
+        self.assertEqual(found[0]["several"], 2)            # about equal: kept together, the single ones next
+        self.assertQuad(found[0]["quad"], both)
+        self.assertQuad(found[1]["quad"], self.LEFT)
+        self.assertQuad(found[2]["quad"], self.RIGHT)
+        with tempfile.TemporaryDirectory() as tmp:          # one picture of both, and it says so
             path = os.path.join(tmp, "two.png")
             Image.fromarray(rgb).save(path)
             code, rep = photo.rectify(path, os.path.join(tmp, "out.png"))
-            self.assertEqual((code, rep["changed"], rep["quad"]["corners"]), (4, False, None))
-            self.assertEqual(os.listdir(tmp), ["two.png"])
-        self.assertIn("side by side", " ".join(rep["warnings"]))
-        self.assertGreaterEqual(len(rep["alternatives"]), 3)        # the two, then both as one
+            self.assertEqual((code, rep["changed"]), (0, True))
+            with mock.patch.object(photo, "_works", lambda *a, **k: []):        # as the outline gives by itself
+                alone = photo.rectify(path, os.path.join(tmp, "alone.png"))[1]
+            with open(os.path.join(tmp, "out.png"), "rb") as a, open(os.path.join(tmp, "alone.png"), "rb") as b:
+                self.assertEqual(a.read(), b.read())
+        self.assertQuad(rep["quad"]["corners"], both)
+        for key in ("quad", "size_out", "frame", "lens", "perspective", "light", "color", "exposure"):
+            self.assertEqual(rep[key], alone[key])
+        said = [w for w in rep["warnings"] if w not in alone["warnings"]]
+        self.assertEqual(len(said), 1)
+        self.assertIn("2 works seem to hang side by side", said[0])
+        self.assertIn("--corners", said[0])
+        self.assertQuad(rep["alternatives"][0]["corners"], self.LEFT)
+        self.assertQuad(rep["alternatives"][1]["corners"], self.RIGHT)
+
+    def test_a_light_stripe_down_one_canvas_is_no_wall_between_two(self):
+        # a band painted from top to bottom of one canvas leaves holes in its top and bottom edges and clean edges
+        # between, as the wall between two works does; but past the canvas's edge the wall is another tone or hue
+        canvas = [self.LEFT[0], self.RIGHT[1], self.RIGHT[2], self.LEFT[3]]
+        band = [self.LEFT[1], self.RIGHT[0], self.RIGHT[3], self.LEFT[2]]
+        for colour in (0.86, (0.84, 0.8, 0.7)):             # lighter than the wall; cream
+            best = self.find(self.scene(0.8, (canvas, (0.5, 0.2, 0.2)), (band, colour)))[0]
+            self.assertNotIn("several", best)
+            self.assertNotIn("beside", best)
+            self.assertQuad(best["quad"], canvas)
+        # of exactly the wall's colour it cannot be told from two works: kept together all the same
+        best = self.find(self.scene(0.8, (canvas, (0.5, 0.2, 0.2)), (band, 0.8)))[0]
+        self.assertEqual(best["several"], 2)
+        self.assertQuad(best["quad"], canvas)
+
+    def test_where_a_cast_shadow_fades_out_is_not_the_sheets_edge(self):
+        # below and beside a white sheet its shadow fades into the wall: no edge to the fine look, one to the coarse
+        # look, and a find with it would be the outermost
+        pic = np.full((600, 800, 3), 0.72, np.float32)
+        cast = io.poly_mask((600, 800), np.array(self.SHEET, float) + [2, 4]).astype(np.float32)
+        pic *= 1 - 0.15 * ndi.gaussian_filter(cast, 3)[..., None]
+        pic[io.poly_mask((600, 800), np.array(self.SHEET, float))] = 0.96
+        pic[io.poly_mask((600, 800), np.array(self.PAINTED, float))] = self.PAINT
+        rgb = np.clip(ndi.gaussian_filter(pic, (0.8, 0.8, 0)) * 255 + 0.5, 0, 255).astype(np.uint8)
+        best = self.find(rgb)[0]
+        self.assertQuad(best["quad"], self.SHEET, 1.5)                # 4.5 px out on the shadow's sides otherwise
+        self.assertFalse(best["coarse"])
 
     def test_the_clearly_larger_of_two_works(self):
         small = [[430, 168], [560, 163.5], [565, 413.5], [435, 418]]

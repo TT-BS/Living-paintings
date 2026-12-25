@@ -7,12 +7,13 @@ finds the painting in the photo and undoes only what the photo did to it:
   boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges at two scales,
                convex quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to
                sub-pixel edge points along each side, following a gentle lens bow. Of the credible ones the outermost
-               whose edges end at its corners is the object; several works hung in line are taken apart, and a sheet
-               that runs out of the photo is reported, not cropped to its painted area. A find with a sheet's plain
-               margin still outside some of its sides gives way to the sheet, or to nothing when the sheet's edge
-               does not hold. A frame, and a mat inside it, is a band of material that goes all round and ends at
-               a straight edge; with --frame auto the painted surface inside is kept. A light, near-neutral band at
-               the outer edge is the sheet's own paper margin and stays, as part of the work.
+               whose edges end at its corners is the object; of works hung in line the clearly largest is taken (about
+               equal ones stay together, with a warning), and a sheet that runs out of the photo is reported, not
+               cropped to its painted area. A find with a sheet's plain margin still outside some of its sides
+               gives way to the sheet, or to nothing when the sheet's edge does not hold. A frame, and a mat inside
+               it, is a band of material that goes all round and ends at a straight edge; with --frame auto the
+               painted surface inside is kept. A light, near-neutral band at the outer edge is the sheet's own
+               paper margin and stays, as part of the work.
   lens         one radial coefficient, kept only when it clearly straightens the sides.
   perspective  the rectangle's real proportions from the camera's 35 mm-equivalent focal length (EXIF), else the
                focal length its two vanishing points give, else a phone's 26 mm (Zhang & He's whiteboard method);
@@ -52,6 +53,7 @@ from . import imgops as io
 DETECT = 1000          # longer side (px) of the copy the boundary is searched on
 RUNS_ON = 0.7          # share of the places just past a corner where a side's edge is still found: it runs on
 COARSE = 3.0           # scale (px there) of the second, coarser look for edges that fine texture or a smear hides
+EDGE_MIN = 0.012       # a step in colour (sRGB, 0..1) across a side below this is no edge: nothing to hold on to
 WORK = 1600            # prepare's default cap: blur and size warnings are judged at this working size
 FILM_DIAG = 43.2666    # mm: the 36 x 24 mm frame that 35 mm-equivalent focal lengths refer to (by its diagonal)
 PHONE_F35 = 26.0       # typical main phone camera, used only to estimate the tilt when the file has no focal length
@@ -575,7 +577,8 @@ def _supports(lines, edges, ang, shape, reach=1, k=0.0):
 def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
     """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px). With a
     lens bend k the sides are sought as that lens bows them; the corners returned are where they are in the photo.
-    coarse is _edge_maps(small, COARSE) when the caller has it."""
+    coarse is _edge_maps(small, COARSE) when the caller has it; a quad is marked coarse when one of its sides is a
+    line that only that look found."""
     h, w = small.shape[:2]
     lines = _hough(edges, ang, mag, t, k=k)
     # A second, coarser look for the sides the first cannot see: against rough plaster, canvas weave or noise a
@@ -583,6 +586,7 @@ def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
     # place at all; over a wider scale the texture averages out and the smear is one edge. The lines the first
     # look did not find are added, and every line is judged on the edges of either scale, whichever hold it better.
     mag2, ang2, edges2, t2 = coarse or _edge_maps(small, COARSE)
+    fine = len(lines)
     lines += [l for l in _hough(edges2, ang2, mag2, t2, n=30, rim=4 + 2 * COARSE, k=k)
               if not any(abs(math.sin(l[0] - m[0])) < 0.03 and
                          abs(l[1] - (m[1] if math.cos(l[0] - m[0]) > 0 else -m[1])) < 3 for m in lines)]
@@ -692,7 +696,8 @@ def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
             q = _order(Cp[i])
             if any(np.abs(q - o["quad"]).max() < 0.005 * diag for o in out):
                 continue
-            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i])})
+            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i]),
+                        "coarse": bool(max(I[i], J[i], K[i], L[i]) >= fine)})
             added += 1
     return out
 
@@ -757,7 +762,7 @@ def _side(img, a, b, ctr, win, passes=2):
         v = np.median(col[:, -k:].mean(1) - col[:, :k].mean(1), axis=0)
         cn = float(np.linalg.norm(v))
         retry = it == 0 and w == win and wide > 1.3 * win
-        if cn < 0.012:
+        if cn < EDGE_MIN:
             if retry:
                 w = wide
                 continue
@@ -1835,6 +1840,41 @@ def _holes(sd):
     return [(float(t[i]), float(t[i + 1])) for i in np.where(gap > max(0.02, 3 * float(np.median(gap))))[0]]
 
 
+def _wall_between(img, strip, clear):
+    """Whether the strip between two parts of a find is the wall behind them. strip: its corners, the first two on
+    one of the two sides of the find that have the hole, the others on the facing side, going round; clear: px to
+    keep off an edge.
+
+    Wall between two works goes on past their top and bottom lines: at either end of the strip, what lies just
+    inside the line and what lies just outside it are one surface, side by side under the same light, so no step
+    at all shows there (less than _side would take for an edge) and neither is rougher than the other. A light band
+    painted across one canvas ends at the canvas's edge: however near the wall's colour, the wall beyond is another
+    tone or another texture. A band of exactly the wall's colour cannot be told from wall. Judged at each end that
+    has wall in the photo past it; at neither, nothing shows that it is wall."""
+    s = np.asarray(strip, float)
+    Hm = _hom([[0, 0], [1, 0], [1, 1], [0, 1]], s)
+    wide = 0.5 * float(np.linalg.norm(s[1] - s[0]) + np.linalg.norm(s[2] - s[3]))
+    long_ = 0.5 * float(np.linalg.norm(s[3] - s[0]) + np.linalg.norm(s[2] - s[1]))
+    v = (clear + np.arange(0.5, 2.0 * clear)) / max(1e-9, long_)        # from clear to three times that off the line
+    u = np.linspace(0.2, 0.8, int(np.clip(0.6 * wide, 8, 96)))          # off the parts and the cores of their shadows
+    h, w = img.shape[:2]
+    ends = 0
+    for end in (0, 1):
+        pair = []
+        for vv in (v, -v):          # just inside the line, just outside it
+            p = _apply(Hm, np.c_[np.tile(u, len(v)), np.repeat(1 - vv if end else vv, len(u))])
+            if ((p > 1) & (p < (w - 1, h - 1))).all():
+                pair.append(_sample(img, p[:, 0], p[:, 1]).reshape(len(v), len(u), 3))
+        if len(pair) < 2:
+            continue
+        ends += 1
+        step = np.median(pair[0].reshape(-1, 3), axis=0) - np.median(pair[1].reshape(-1, 3), axis=0)
+        rough = [float(np.median(_texture(io.rgb_to_lab(a) * 100.0))) for a in pair]
+        if float(np.linalg.norm(step)) >= EDGE_MIN or max(rough) > max(1.5, 2.0 * min(rough)):
+            return False            # 1.5: what plain wall stays below (as in _continues)
+    return ends > 0
+
+
 def _works(rgb, find, win, judge, depth=0):
     """The separate works that one find spans, as they hang (from the left or the top), each refined and judged; []
     when it is one work.
@@ -1842,7 +1882,8 @@ def _works(rgb, find, win, judge, depth=0):
     Works hung side by side at one height: their top edges are one line and their bottom edges another, so the quad
     round all of them holds on four sides and is the outermost. Its top and bottom then have a hole at the same place
     (the wall between two works), and from hole to hole run the two sides that face each other. A thumb on each side
-    of a held sheet makes such holes too, but no edge runs between them."""
+    of a held sheet makes such holes too, but no edge runs between them; a light stripe painted from top to bottom of
+    one canvas makes them with clean edges between, but is not the wall (_wall_between)."""
     q, sides = find["quad"], find["ref"]["sides"]
     for i in (0, 1):                # holes in top and bottom, then in right and left
         facing = [(a1, b1, a2, b2) for a1, b1 in _holes(sides[i]) for a2, b2 in _holes(sides[i + 2])
@@ -1851,6 +1892,8 @@ def _works(rgb, find, win, judge, depth=0):
             j = (i + 1) % 4
             go, back = q[j] - q[i], q[(i + 3) % 4] - q[i + 2]          # along the side, and along the one facing it
             p1, p2, p3, p4 = q[i] + a1 * go, q[i] + b1 * go, q[i + 2] + a2 * back, q[i + 2] + b2 * back
+            if not _wall_between(rgb, [p1, p2, p3, p4], win):
+                continue
             # each part's corners, and which of its sides is the new one, facing the other part
             parts = (([q[0], p1, p4, q[3]], 1), ([p2, q[1], q[2], p3], 3)) if i == 0 else \
                 (([q[0], q[1], p1, p4], 2), ([p3, p2, q[2], q[3]], 0))
@@ -1993,12 +2036,14 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     win = 2.0 / sc + 3.0
     vq, note = _vision_quads(photo, (W, H))
     coarse = _edge_maps(small, COARSE)
-    jobs = [(e["quad"] / sc, win) for e in _edge_quads(small, mag, ang, edges, thr, coarse=coarse)]
+    quads = _edge_quads(small, mag, ang, edges, thr, coarse=coarse)
+    jobs = [(e["quad"] / sc, win) for e in quads]
     jobs += [(v["quad"], max(6.0, 0.006 * diag)) for v in vq]
     with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
         refs = list(pool.map(lambda j: _refine(rgb, j[0], j[1]), jobs))
     ne = len(jobs) - len(vq)
-    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges"} for ref in refs[:ne]]
+    cands = [{"quad": ref["quad"], "ref": ref, "source": "edges", "coarse": e.get("coarse", False)}
+             for e, ref in zip(quads, refs)]
     for v, ref in zip(vq, refs[ne:]):
         same = [c for c in cands if np.abs(c["quad"] - ref["quad"]).max() < 0.015 * diag]
         for c in same:
@@ -2054,16 +2099,17 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         k, sb, sa = _lens_fit([sd["pts"] for sd in lead["ref"]["sides"] if sd["support"] >= 0.5], (W / 2.0, H / 2.0),
                               diag / 2.0)
         if abs(k) >= 0.03 and _bent(k, sb, sa, (W, H)):
-            more = [e["quad"] / sc for e in _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)]
+            more = _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)
             seen = [j[0] for j in jobs] + [c["quad"] for c in cands]
             # the outermost is taken in the end, so nothing smaller than the surest is of use
-            more = [q for q in more if _area(q) >= 0.97 * _area(lead["quad"]) and
-                    not any(np.abs(q - s).max() < 0.003 * diag for s in seen)]
+            more = [e for e in more if _area(e["quad"] / sc) >= 0.97 * _area(lead["quad"]) and
+                    not any(np.abs(e["quad"] / sc - s).max() < 0.003 * diag for s in seen)]
             with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
-                refs = list(pool.map(lambda q: _refine(rgb, q, win), more))
-            for ref in refs:
+                refs = list(pool.map(lambda e: _refine(rgb, e["quad"] / sc, win), more))
+            for e, ref in zip(more, refs):
                 if not any(np.abs(ref["quad"] - c["quad"]).max() < 0.002 * diag for c in cands):
-                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges"})
+                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges",
+                                  "coarse": e.get("coarse", False)})
                     judge(cands[-1])
 
     cands.sort(key=lambda c: -c["score"])
@@ -2078,21 +2124,28 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         pool = [c for c in good if c["conf"] >= 0.75 * top]
         if any(c["reach"] >= 0.6 for c in pool):
             pool = [c for c in pool if c["reach"] >= 0.6]
+        # The coarse look is for sides the fine one cannot see. A find that needed it, with every corner within its
+        # reach (three times its scale) of a find the fine look made alone, shows no other side than that one has:
+        # just outside a sharp edge the coarse look takes the place where its cast shadow fades out for an edge
+        # too, and the outermost would then be the sheet with a strip of its shadow.
+        sharp = [c for c in pool if not c.get("coarse")]
+        pool = [c for c in pool if not c.get("coarse") or
+                not any(np.abs(c["quad"] - f["quad"]).max() < 3 * COARSE / sc for f in sharp)]
         best = max(pool, key=lambda c: c["area"])
         rest = [c for c in cands if c is not best]
         works = _works(rgb, best, win, judge)
         if works:
             # the largest is taken when it is clearly the largest (on the wall: in the photo the nearer one looks
-            # larger); otherwise nothing can tell which one is meant
+            # larger); otherwise nothing can tell which one is meant (or whether they are one work with a band of
+            # the wall's colour across it), and they stay together: the find goes on as one work would
             wall = _hom(best["quad"], [[0, 0], [1, 0], [1, 1], [0, 1]])
             size = [_area(_apply(wall, c["quad"])) for c in works]
             most = int(np.argmax(size))
-            clear = works[most]["conf"] >= MIN_CONF and size[most] >= 1.4 * sorted(size)[-2]
-            if clear:
-                works.insert(0, works.pop(most))
-            works[0]["beside" if clear else "several"] = len(works)
             rest = [c for c in rest if all(np.abs(c["quad"] - w["quad"]).max() >= 0.003 * diag for w in works)]
-            return works + [best] + rest, note          # with the find itself, should it be one work after all
+            if works[most]["conf"] >= MIN_CONF and size[most] >= 1.4 * sorted(size)[-2]:
+                works.insert(0, works.pop(most))
+                works[0]["beside"] = len(works)
+                return works + [best] + rest, note      # with the find itself, should it be one work after all
         cut = _cut_off(best, rest, small, sc)
         # blurred, by the find's own sides as the warnings judge them: out of focus, or smeared in one direction
         sw = [v for v in _side_widths(rgb, best["ref"]["sides"], min(1.0, WORK / float(max(W, H)))) if v is not None]
@@ -2134,6 +2187,9 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
             cands = [cut[0], best] + [c for c in rest if c is not cut[0]]
         elif cut:
             best["frame_cut"] = cut[1]      # a frame goes anyway: the picture inside it is all there
+        if works and not cands[0].get("cut_off"):
+            cands[0]["several"] = len(works)            # kept together; the single ones come next
+            cands = cands[:1] + works + cands[1:]
     return cands, note
 
 
@@ -2465,13 +2521,13 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if vis_note:
         rep["vision"] = vis_note
     lead = cands[0] if cands else {"conf": 0.0}
-    several, cut, margin = lead.get("several"), lead.get("cut_off"), lead.get("margin")   # found, but not to crop to
-    works = several or lead.get("beside") or 0
-    best = lead if lead["conf"] >= MIN_CONF and not several else None
+    cut, margin = lead.get("cut_off"), lead.get("margin")              # found, but not to crop to
+    works = lead.get("several") or lead.get("beside") or 0
+    best = lead if lead["conf"] >= MIN_CONF else None
     flat = False
-    if (best or several or cut or margin) and lead["source"] != "given" and not cam["camera_photo"] and \
+    if (best or cut or margin) and lead["source"] != "given" and not cam["camera_photo"] and \
             _square_on(lead["quad"]):
-        flat, best, several, cut, margin = True, None, None, None, None
+        flat, best, cut, margin = True, None, None, None
     rep["alternatives"] = [{"corners": [[_r(x, 1), _r(y, 1)] for x, y in c["quad"]], "source": c["source"],
                             "confidence": _r(c["conf"])} for c in cands[(1 if best else 0):max(4, works + 1)]]
     found = best
@@ -2523,7 +2579,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         # work's own paper, and correcting the whole photo by it would only recolour the wall and the work alike
         if cam["camera_photo"]:
             unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
-        if unsure or several or cut or margin:
+        if unsure or cut or margin:
             evid, kind, wit = None, "none", None
     walled = whole and found is None and evid is not None and _whole_frame(cam, W, H)
     if walled:
@@ -2549,6 +2605,11 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
     if best["source"] is not None:
         rep["quad"] = {"corners": [[_r(x, 1), _r(y, 1)] for x, y in art_photo], "source": best["source"],
                        "confidence": _r(best["conf"])}
+        if best.get("several"):
+            warn("%d works seem to hang side by side in the photo, about equal in size, so nothing tells which one "
+                 "is meant: they were kept together in one picture. If only one of them is the work, pass its corners "
+                 "as --corners: the first %d of the alternatives are the single works, in the order they hang" %
+                 (best["several"], best["several"]))
         if best.get("beside"):
             warn("%d works are in the photo side by side (or one work with a band of the wall's colour across it); "
                  "the largest was taken. If another is meant, or they are one work, pass its corners as --corners: "
@@ -2560,7 +2621,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             warn("the %s edge of the work is not visible in the photo (glare, shadow or a background as light as "
                  "the paper); Apple Vision placed it. Check that side on the review sheet, or reshoot against a "
                  "darker background" % best["blind_side"])
-    elif cands and not several:
+    elif cands:
         rep["quad"]["confidence"] = _r(cands[0]["conf"])
 
     # ---- 5. proportions and output size
@@ -2682,13 +2743,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                            "--corners to crop it anyway")
         if whole and found is None:
             hint = ""
-            if several:
-                hint = (" %d works are in the photo side by side (the first %d alternatives): pass the corners of the "
-                        "one you want." % (several, several))
-                warn("%d works are in the photo side by side and nothing tells which one is meant, so nothing was "
-                     "corrected: pass the corners of the one you want as --corners (the first %d alternatives; if they "
-                     "are one work, the one after them), or photograph it alone" % (several, several))
-            elif cut:
+            if cut:
                 hint = (" The work seems to be cut off by the photo: alternatives[0] is what shows of it, "
                         "alternatives[1] the rectangle inside it.")
                 warn("the work seems to be cut off by the photo: its edges run on to the border of the photo past "
@@ -2712,7 +2767,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                      "taken as wall or table, not as the work's own paper margin. Pass the work's corners with "
                      "--corners (the photo's own four corners if the sheet fills it)")
             # a flat picture's painted lines are no hint
-            for c in (cands[:3] if cam["camera_photo"] and not (several or cut or margin) else []):
+            for c in (cands[:3] if cam["camera_photo"] and not (cut or margin) else []):
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
                 out_ = (q_[:, 0] < 2) | (q_[:, 0] > W - 2) | (q_[:, 1] < 2) | (q_[:, 1] > H - 2)
