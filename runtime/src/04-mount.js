@@ -90,9 +90,9 @@ LP.mount = function (target, scene, opts) {
   if (canvas !== el) {
     if (/^(static)?$/.test(getComputedStyle(el).position)) { el.style.position = 'relative'; ownsPosition = true; }      // '' while not in the page yet
     if (!el.style.aspectRatio && !(el.clientHeight > 4)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
-    canvas.style.cssText = LP.BARE + 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0;background:none;outline:0'; canvas.setAttribute('aria-hidden', 'true');
-    // Right after the image: a link around the image keeps its clicks, and what the page lays over the image stays over it. Before it would do too,
-    // unless the image has a background to cover the canvas with; and the end, unless something there lies over the image.
+    canvas.style.cssText = LP.BARE + 'position:absolute;left:0;top:0;width:100%;height:100%;display:block;opacity:0;background:none;outline:0;pointer-events:none'; canvas.setAttribute('aria-hidden', 'true');
+    // Right after the image: what the page lays over the image stays over it. Before it would do too, unless the image has a background
+    // to cover the canvas with; and the end, unless something there lies over the image. The image itself stays what the pointer meets.
     var css = getComputedStyle(fallback), r1 = fallback.getBoundingClientRect(), places = [fallback.nextSibling], free = r1.width > 0 && r1.height > 0;
     if (css.backgroundColor === 'rgba(0, 0, 0, 0)' && css.backgroundImage === 'none') places.push(fallback);
     for (var s = fallback.nextElementSibling; s; s = s.nextElementSibling) {
@@ -540,8 +540,6 @@ LP.mount = function (target, scene, opts) {
   }
   function status() {
     var none = inst.reduced || inst.error || lost;
-    // while only the image is shown, the page's own link, menu and selection reach it through the invisible canvas
-    if (canvas !== el) canvas.style.pointerEvents = none || userPaused ? 'none' : '';
     if (!btn) return;
     // the label says what a press does, so no pressed state beside it; nothing to pause (or on paper), no button
     btn.style.display = none || printing ? 'none' : ''; btn.textContent = userPaused ? '▶' : '❚❚';
@@ -654,8 +652,11 @@ LP.mount = function (target, scene, opts) {
   }
   // A finger that comes down may be about to scroll the page: it counts as a touch of the picture once it lifts where it came down.
   var finger = null;
+  function inPicture(e) { var r = canvas.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; }
   function onDown(e) {
-    if (e.target !== canvas || e.button > 0) return;
+    // the pointer meets the image, through the canvas, or what holds the image if the page made the image itself untouchable; not a title over it
+    if (canvas === el ? e.target !== canvas : !e.target.contains(fallback) || !inPicture(e)) return;
+    if (e.button > 0) return;
     if (e.pointerType === 'touch') finger = { id: e.pointerId, x: e.clientX, y: e.clientY }; else pokeAt(e);
   }
   function onUp(e) {
@@ -732,6 +733,8 @@ LP.mount = function (target, scene, opts) {
   // on the container, in the capture phase: the canvas in it can be exchanged
   listen(el, 'webglcontextlost', onLost, true); listen(el, 'webglcontextrestored', onRestored, true);
   listen(window, 'pointermove', onMove, { passive: true }); listen(el, 'pointerdown', onDown, { passive: true });
+  // a mouse that moves with its button down is meant for the picture; an image would be dragged off as a ghost
+  listen(el, 'dragstart', function (e) { if (e.target === fallback && away && !fallback.hasAttribute('draggable')) e.preventDefault(); });
   listen(window, 'pointerup', onUp, { passive: true }); listen(window, 'pointercancel', onUp, { passive: true });
   listen(window, 'beforeprint', onPrint); listen(window, 'afterprint', onPrint);
   listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);

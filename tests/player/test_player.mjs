@@ -112,9 +112,12 @@ const tests = {
     }
     await t.close();
   },
-  'a link around the image and a title over it keep working': async () => {
+  'a link around the image, a title over it and the image\'s own clicks and hover keep working': async () => {
     const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div><a id="l" href="#gone"><img style="width:240px"></a>'));
-    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title');
+    const click = async (x, y) => { for (const type of ['mousePressed', 'mouseReleased']) await t.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }); };
+    await t.run(`window.p = mount('#a'); window.clicks = 0; p.fallback.onclick = () => clicks++; await until(() => shows(p) === 'motion')`); await click(120, 80); await click(5, 5);
+    equal(await t.run(`return [clicks, p.world.events.filter((e) => e.type === 'tap').length, location.hash, document.elementFromPoint(5, 5).id, document.elementFromPoint(120, 80).matches('img')]`), [1, 1, '#there', 'h', true], 'one click on image, picture and link, none through the title');
+    await t.run(`location.hash = ''`);
     equal(await t.run(`p = mount('#l'); await until(() => shows(p) === 'motion'); document.querySelector('#l button').click(); return [p.playing, location.hash]`), [false, ''], 'the button in a link pauses and does not follow it'); await t.close();
   },
   'page rules that count neighbours, or style every child, notice neither canvas nor button': async () => {
