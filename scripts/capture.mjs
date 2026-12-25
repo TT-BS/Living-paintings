@@ -10,7 +10,8 @@
  *   node capture.mjs <index.html> --out <dir> --video 16 [--fps 30] [--keep-frames] [--encoder auto|ffmpeg|avfoundation] [--hevc]
  *
  * Options
- *   --width N          frame width in px (default 720); height follows the picture
+ *   --width N          frame width in px (default 720); height follows the picture. More than the browser can draw
+ *                      (often about 8000 px a side or 33 million in all) is an error, not a cropped frame
  *   --pointer SPEC     none (default) | orbit:START-END | sweep:START-END | corners:START-END | hold:START-END:NX,NY
  *                      moves a virtual pointer so the change of viewpoint can be judged (seconds). corners
  *                      visits the four extremes of the view (left, right, top, bottom); hold keeps the

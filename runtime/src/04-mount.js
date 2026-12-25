@@ -67,7 +67,7 @@ LP.mount = function (target, scene, opts) {
   var inst = { world: world, canvas: canvas, fallback: fallback, playing: false, ready: null, reduced: !!(mq && mq.matches), scripted: false, disposed: false, error: null, renders: 0, resting: false, restUntil: null, restChecks: 0, restDeclines: 0 };
   LP.instances.push(inst); el.__livingPicture = inst;
   var G = null, raf = 0, lastNow = 0, acc = 0, visible = !document.hidden, onscreen = true, userPaused = opts.autoplay === false, btn = null;
-  var generation = 0, pending = null, controller = null, removers = [], lost = false, io = null;
+  var generation = 0, pending = null, controller = null, removers = [], lost = false, io = null, printing = false;
   var STEP = 1 / 60;
   var sleep = null, restTimer = 0, restTicket = 0, restBlockedUntil = -1;
   function listen(target, name, fn, options) { target.addEventListener(name, fn, options); removers.push(function () { target.removeEventListener(name, fn, options); }); }
@@ -183,7 +183,7 @@ LP.mount = function (target, scene, opts) {
     }
     G = null; world.G = null; world.layers = []; world.byId = {}; world.order = [];
   }
-  function fail(error) { inst.error = error; clearRest(); stop(); still(); if (opts.onError) opts.onError(error); else if (root.console) root.console.warn(error); }
+  function fail(error) { inst.error = error; clearRest(); stop(); still(); status(); if (opts.onError) opts.onError(error); else if (root.console) root.console.warn(error); }
   function reset() {
     clearRest(); restBlockedUntil = -1;
     world.rng = LP.rng(scene.seed || 1); world.time = 0; world.ripples = []; world.events = []; acc = 0;
@@ -252,6 +252,8 @@ LP.mount = function (target, scene, opts) {
       if (cw * chh > cap) { var sc = Math.sqrt(cap / (cw * chh)); cw = Math.max(2, Math.round(cw * sc)); chh = Math.max(2, Math.round(chh * sc)); }
     }
     if (canvas.width !== cw || canvas.height !== chh) { canvas.width = cw; canvas.height = chh; }
+    // the browser may give fewer pixels than asked (a very long picture, a small graphics chip): draw the whole picture into those
+    cw = gl.drawingBufferWidth || cw; chh = gl.drawingBufferHeight || chh;
     gl.viewport(0, 0, cw, chh);
     gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(G.prog);
@@ -432,11 +434,16 @@ LP.mount = function (target, scene, opts) {
       } else if (!tryRest() && !inst.playing) { inst.playing = true; lastNow = performance.now(); if (!raf) raf = requestAnimationFrame(loop); }
     } catch (error) { fail(error); }
     if (userPaused || inst.reduced || inst.disposed || lost) still();
-    if (btn) {
-      btn.disabled = inst.reduced; btn.textContent = userPaused ? '▶' : '❚❚';
-      btn.setAttribute('aria-label', userPaused ? (opts.playLabel || 'Play motion') : (opts.pauseLabel || 'Pause motion'));
-      btn.setAttribute('aria-pressed', userPaused ? 'true' : 'false');
-    }
+    status();
+  }
+  function status() {
+    var none = inst.reduced || inst.error || lost;
+    // while only the image is shown, the page's own link, menu and selection reach it through the invisible canvas
+    if (canvas !== el) canvas.style.pointerEvents = none || userPaused ? 'none' : '';
+    if (!btn) return;
+    // the label says what a press does, so no pressed state beside it; nothing to pause (or on paper), no button
+    btn.style.display = none || printing ? 'none' : ''; btn.textContent = userPaused ? '▶' : '❚❚';
+    btn.setAttribute('aria-label', userPaused ? (opts.playLabel || 'Play motion') : (opts.pauseLabel || 'Pause motion'));
   }
   inst.play = function () {
     if (inst.disposed) return;
@@ -491,7 +498,12 @@ LP.mount = function (target, scene, opts) {
       original.getContext('2d').drawImage(fallback, 0, 0, original.width, original.height);
       return original.toDataURL(type || 'image/png', q);
     }
-    try { render(); return canvas.toDataURL(type || 'image/png', q); } catch (error) { fail(error); throw error; }
+    try {
+      render(); var fs1 = inst.fixedSize, gl = G.gl;
+      if (fs1 && (gl.drawingBufferWidth !== fs1[0] || gl.drawingBufferHeight !== fs1[1]))
+        throw new Error('living-picture: this browser cannot draw ' + fs1.join('x') + ' (it gave ' + gl.drawingBufferWidth + 'x' + gl.drawingBufferHeight + '); ask for a smaller size');
+      return canvas.toDataURL(type || 'image/png', q);
+    } catch (error) { fail(error); throw error; }
   };
   inst.destroy = function () {
     if (inst.disposed) return;
@@ -536,7 +548,17 @@ LP.mount = function (target, scene, opts) {
     else if (scene.tap === 'ripple') world.ripple(x, y, 1);
     else if (scene.tap !== 'none') world.wind.puff(x, y, world.wind.dir[0], world.wind.dir[1] - 0.2, 0.9);
   }
+  // A finger that comes down may be about to scroll the page: it counts as a touch of the picture once it lifts where it came down.
+  var finger = null;
   function onDown(e) {
+    if (e.button > 0) return;
+    if (e.pointerType === 'touch') finger = { id: e.pointerId, x: e.clientX, y: e.clientY }; else pokeAt(e);
+  }
+  function onUp(e) {
+    var f = finger; if (!f || f.id !== e.pointerId) return;
+    finger = null; if (e.type === 'pointerup' && Math.hypot(e.clientX - f.x, e.clientY - f.y) < 12) pokeAt(e);
+  }
+  function pokeAt(e) {
     if (inst.disposed || inst.scripted || inst.reduced || userPaused || !G) return;
     var r = pictureRect(); if (r.width && r.height) poke((e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H);
   }
@@ -553,7 +575,14 @@ LP.mount = function (target, scene, opts) {
     if (next !== world.scroll && G && !interruptRest()) return;
     world.scroll = next;
   }
-  function onVis() { visible = !document.hidden; wake(); }
+  function onVis() { visible = !document.hidden && !printing; wake(); }
+  // a WebGL canvas prints blank: paper gets the still picture
+  var beforePrint = false;
+  function onPrint(e) {
+    if (!printing) beforePrint = away;
+    printing = e.type === 'beforeprint'; onVis();
+    if (printing) still(); else if (beforePrint && G && !inst.resting && !inst.error) showMotion();
+  }
   function controls() {
     if (opts.controls === false || canvas === el) return;
     btn = document.createElement('button'); btn.type = 'button';
@@ -589,10 +618,12 @@ LP.mount = function (target, scene, opts) {
     }).finally(function () { if (ticket === generation) { pending = null; controller = null; } });
     return pending;
   }
-  function onLost(e) { e.preventDefault(); if (inst.disposed) return; lost = true; clearRest(); stop(); still(); cancelLoad(); releaseGraphics(); }
+  function onLost(e) { e.preventDefault(); if (inst.disposed) return; lost = true; clearRest(); stop(); still(); status(); cancelLoad(); releaseGraphics(); }
   function onRestored() { if (inst.disposed) return; lost = false; inst.ready = initialize(); inst.ready.catch(function () {}); }
   listen(canvas, 'webglcontextlost', onLost); listen(canvas, 'webglcontextrestored', onRestored);
   listen(window, 'pointermove', onMove, { passive: true }); listen(canvas, 'pointerdown', onDown, { passive: true });
+  listen(window, 'pointerup', onUp, { passive: true }); listen(window, 'pointercancel', onUp, { passive: true });
+  listen(window, 'beforeprint', onPrint); listen(window, 'afterprint', onPrint);
   listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
   if (typeof IntersectionObserver === 'function') { io = new IntersectionObserver(function (en) { if (inst.disposed) return; onscreen = !!(en[0] && en[0].isIntersecting); wake(); }, { rootMargin: '80px' }); io.observe(canvas); }
   if (mq) {
@@ -607,6 +638,7 @@ LP.mount = function (target, scene, opts) {
     else if (mq.addListener) { mq.addListener(onMq); removers.push(function () { mq.removeListener(onMq); }); }
   }
   reset(); controls(); still(); wake(); inst.ready = initialize();
+  inst.ready.catch(function () {});      // already reported by fail(); a page that does not wait for it gets no second, unhandled error
   return inst;
 };
 
