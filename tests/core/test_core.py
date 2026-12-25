@@ -789,13 +789,27 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
         self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes-unfinished.md", "notes.md", "work"])
 
-    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+    def killed_new(self):
+        """The job as a `new` leaves it that is killed outright while rectify runs."""
         p = self.held_new()
         p.kill()
         p.wait()
         os.remove(self.hold)
         while not self.free():
             time.sleep(0.05)
+
+    def everything(self):
+        """{path: content} of the job folder; None for a folder."""
+        out = {}
+        for base, dirs, files in os.walk(self.job):
+            out.update((os.path.join(base, n), None) for n in dirs)
+            for n in files:
+                with open(os.path.join(base, n), "rb") as f:
+                    out[os.path.join(base, n)] = f.read()
+        return out
+
+    def test_files_half_moved_in_are_taken_back_but_not_changed_ones(self):
+        self.killed_new()
         hidden = next(n for n in os.listdir(self.job) if n.startswith(".living-picture-new-"))
         sha = "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2"          # of b"foobar"
         with open(os.path.join(self.job, hidden, "moving.json"), "w") as f:
@@ -803,9 +817,43 @@ class CommandLine(unittest.TestCase):
         for n, text in (("look.jpg", "foobar"), ("clean.png", "changed since")):
             with open(os.path.join(self.job, n), "w") as f:
                 f.write(text)
+        before = self.everything()
         code, said, _ = self.run_(self.new("--as-is"))
-        self.assertEqual((code, "already has clean.png" in said["error"]), (2, True))
-        self.assertEqual(os.listdir(self.job), ["clean.png"])
+        self.assertEqual((code, "no record of clean.png. Nothing was changed" in said["error"]), (2, True))
+        self.assertEqual(self.everything(), before)
+        os.rename(os.path.join(self.job, "clean.png"), os.path.join(self.d, "clean.png"))
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        self.assertEqual(sorted(os.listdir(self.job)), ["look.jpg", "notes.md", "work"])
+
+    def test_a_job_gone_on_with_by_hand_is_left_alone(self):
+        self.killed_new()
+        notes, tool = os.path.join(self.job, "notes.md"), os.path.join(ROOT, "scripts", "picture.py")
+        prepare = [sys.executable, tool, "prepare", self.pic, "--out", os.path.join(self.job, "work")]
+        self.assertEqual(self.run_(prepare)[0], 0)
+        with open(notes, "a", encoding="utf-8") as f:
+            f.write("my reading of the picture\n")
+        before = self.everything()
+        for more in ([], ["--reprepare"]):
+            code, said, _ = self.run_(self.new("--as-is", *more))
+            self.assertEqual((code, "no record of work/picture.png. Nothing was changed" in said["error"]), (2, True))
+            self.assertEqual(self.everything(), before)
+        with open(notes, encoding="utf-8") as f:           # the way to keep it that the message gives
+            text = [ln for ln in f if not ln.startswith("<!-- living-picture new")]
+        with open(notes, "w", encoding="utf-8") as f:
+            f.writelines(text)
+        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        with open(notes, encoding="utf-8") as f:
+            self.assertIn("my reading of the picture\n", f.read())
+
+    def test_a_refusal_leaves_the_leftovers_of_a_finished_job_too(self):
+        self.assertEqual(self.run_(self.new("--as-is"))[0], 0)
+        hidden = os.path.join(self.job, ".living-picture-new-abcd1234")
+        os.mkdir(hidden)
+        os.utime(hidden, (time.time() - 7200,) * 2)
+        code, said, _ = self.run_(self.new("--as-is"))
+        self.assertEqual((code, "Nothing was changed" in said["error"], os.path.isdir(hidden)), (2, True, True))
+        self.assertEqual(self.run_(self.new("--reprepare"))[0], 0)
+        self.assertFalse(os.path.isdir(hidden))
 
     def test_a_tool_that_hangs_is_ended_and_named(self):
         open(self.hold, "w").close()
