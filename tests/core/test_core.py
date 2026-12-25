@@ -191,6 +191,62 @@ class Bundle(unittest.TestCase):
         self.assertIn('alt="a &quot;b&quot;"', page)
 
 
+def _cells(lo, hi, colour, light=None, mat=False):
+    """Evidence cells of one plain material in the ring lo..hi round the work (work coordinates, the work is -1..1),
+    as rectify hands them to _light_colour; light(uv) scales them."""
+    t = np.linspace(-hi, hi, 19)
+    uv = np.array([(u, v) for u in t for v in t if lo <= max(abs(u), abs(v))])
+    side = np.where(np.abs(uv[:, 1]) >= np.abs(uv[:, 0]), np.where(uv[:, 1] < 0, 0, 2), np.where(uv[:, 0] > 0, 1, 3))
+    lit = np.ones(len(uv)) if light is None else light(uv)
+    return {"uv": uv, "rgb": np.asarray(colour, float)[None] * lit[:, None], "side": side,
+            "clip": np.zeros(len(uv), bool), "mat": mat}
+
+
+class PhotoLight(unittest.TestCase):
+    """What the evidence round or inside a work says about its light."""
+    WHITE, WALL, CREAM = np.array([0.86, 0.86, 0.85]), np.array([0.80, 0.80, 0.79]), np.array([0.85, 0.77, 0.57])
+    LAMP = np.array([1.27, 0.96, 0.56])            # a warm lamp the white balance left in
+    GRID = np.array([(u, v) for u in np.linspace(-0.96, 0.96, 24) for v in np.linspace(-0.96, 0.96, 24)])
+
+    def _decide(self, cells, kind="margin"):
+        said = []
+        out = photo._light_colour(cells, kind, self.GRID, "auto", "auto", False, True, said.append)
+        return out + (said,)
+
+    def test_a_hard_shadow_is_refused_not_half_corrected(self):
+        band = lambda uv: np.where(np.abs(uv[:, 0] + 0.6 * uv[:, 1] - 0.3) < 0.25, 0.7, 1.0)     # crisp, diagonal
+        field, _, _, lrep, _, said = self._decide(_cells(0.85, 0.98, self.WHITE, band))
+        self.assertIsNone(field)
+        self.assertIn("cannot follow", lrep["why"])
+        self.assertTrue(any("hard edge" in w for w in said))
+
+    def test_a_soft_shadow_over_part_of_the_sheet_is_followed(self):
+        # the photographer's own shadow over the lower part, its edge soft: a robust cubic sets every shaded cell
+        # aside, and the field it leaves is one the work never had
+        shade = lambda uv: 1.0 - 0.28 / (1.0 + np.exp(-(uv[:, 1] - 0.25 + 0.2 * uv[:, 0]) / 0.07))
+        field, _, _, lrep, _, said = self._decide(_cells(0.75, 0.98, self.WHITE, shade))
+        self.assertIsNotNone(field, lrep.get("why"))
+        self.assertEqual(said, [])
+        left = np.log(shade(self.GRID)) - field[0](self.GRID)
+        self.assertLess(np.ptp(np.percentile(left, [2, 98])), 0.16)      # of 0.33; 0.21 with the shaded cells set aside
+
+    def test_what_lies_along_the_work_is_no_hard_shadow(self):
+        # wall evidence with more than a tenth of it off the field, all of it beside the work: the sheet's own margin
+        # outside a boundary drawn too tight (all round), or a white desk below it (one side). A lamp's fall-off is
+        # still evened out from the rest.
+        lamp = lambda uv: 1.0 - 0.15 * uv[:, 0]
+        rim = lambda uv: lamp(uv) * np.where(np.abs(uv).max(1) < 1.14, 1.2, 1.0)
+        desk = lambda uv: lamp(uv) * np.where(uv[:, 1] > 1.35, 1.25, 1.0)
+        for light in (rim, desk):
+            cells = _cells(1.05, 1.6, self.WALL, light)
+            self.assertGreater((light(cells["uv"]) / lamp(cells["uv"]) > 1.1).mean(), 0.1)
+            field, _, _, lrep, _, said = self._decide(cells, kind="surround")
+            self.assertIsNotNone(field, lrep.get("why"))
+            self.assertEqual(said, [])
+            across = field[0](np.array([[-0.9, 0.0], [0.9, 0.0]]))
+            self.assertAlmostEqual(float(across[0] - across[1]), np.log(1.135 / 0.865), delta=0.03)
+
+
 class Photo(unittest.TestCase):
     def test_spline_in_bands_equals_the_whole(self):
         plane = np.random.default_rng(5).random((130, 210)).astype(np.float32)

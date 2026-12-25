@@ -17,7 +17,7 @@ finds the painting in the photo and undoes only what the photo did to it:
   light        a smooth illumination field fitted, in the work's own plane, only to neutral, uniform evidence (paper
                margin or mat, else plain wall or table round the work): a robust cubic where the evidence surrounds
                the work, a smoothing spline on what it leaves when that is clearly more than noise; divided out when
-               it clearly exceeds the noise.
+               it clearly exceeds the noise, and never when a hard shadow leaves part of the evidence off it.
   colour       von Kries gains in linear light from the same evidence, only along the warm-cool (Planckian) axis and
                only when the evidence is near-neutral; capped. Never grey-world on the painting itself.
 
@@ -1230,6 +1230,8 @@ def _nn_noise(uv, r):
 
 SPLINE_LAM = 0.3       # smoothing of the spline on what the cubic leaves (uv spans about -1..1)
 SPLINE_GATE = 1.6      # ... used only when the cubic leaves this many times the neighbour-to-neighbour noise
+SPLINE_ALL = 0.04      # ... through every cell only if it passes 95% of them this closely (log light; the benchmark's
+                       # soft shadows leave 0.02, its hard ones and a second surface beside the work 0.08 and more)
 
 
 def _light_field(uv, logy, side, top=3, low=None):
@@ -1238,9 +1240,11 @@ def _light_field(uv, logy, side, top=3, low=None):
     Light on a wall or a sheet is a smooth function of the position on that plane (a lamp's falloff, a broad
     hotspot, vignetting), which a cubic fitted all round follows to about 1-3% over the work; when it leaves
     structure clearly above the noise between neighbouring cells (the soft edge of a shadow), a smoothing spline
-    on its residuals follows that too. low: (uv, log light) of clipped evidence, where the light is at least that:
-    added where the model falls short of it (censored data). Returns (predict(uv) -> log light, name, scatter,
-    inliers over the unclipped evidence)."""
+    on its residuals follows that too. The robust fit sets aside what a cubic cannot follow, which may be blemishes or
+    the whole of a soft shadow, so when that is more than a twentieth of the cells a cubic and spline through every
+    cell is tried: blemishes and hard edges stay off it, the soft shadow does not. low: (uv, log light) of clipped
+    evidence, where the light is at least that: added where the model falls short of it (censored data). Returns
+    (predict(uv) -> log light, name, scatter, inliers over the unclipped evidence)."""
     beta, s = _robust_lstsq(_poly(uv, 2), logy)
     inl = np.abs(logy - _poly(uv, 2) @ beta) < max(3 * s, 0.015)        # paint marks, a thumb, a nail hole
     seen = len(set(side[inl].tolist()))
@@ -1269,6 +1273,18 @@ def _light_field(uv, logy, side, top=3, low=None):
         q = np.asarray(q, float).reshape(-1, 2)
         v = _poly(q, deg) @ beta
         return v + spl(q) if spl is not None else v
+
+    if inl.mean() < 0.95 and top == 3 and len(set(side.tolist())) == 4 and len(uv) >= 60 and \
+            not (low is not None and len(low[0])) and \
+            (np.ptp(pred(uv[inl])) >= FIELD_MIN or (np.abs(logy - pred(uv)) > 0.1).mean() > 0.05):
+        # (with even light otherwise, small steps are the material's own, such as the lit and shaded sides of a frame)
+        b_all = np.linalg.lstsq(_poly(uv, 3), logy, rcond=None)[0]
+        r = logy - _poly(uv, 3) @ b_all
+        s_all = _tps(uv, r, lam=SPLINE_LAM)
+        r = np.abs(r - s_all(uv))
+        if np.percentile(r, 95) <= SPLINE_ALL:
+            beta, spl, deg, name, s = b_all, s_all, 3, "cubic+spline", 1.4826 * float(np.median(r))
+            inl = r < max(3 * s, 0.015)
     return pred, name, max(s, 0.004), inl
 
 
@@ -1706,6 +1722,26 @@ def _evidence(bands, small_lin, mag, outer_small, sc, whole):
     return None, "none"
 
 
+def _astray(uv, dev, side, reach):
+    """How much of the evidence a hard shadow across the work (or a patch of sun) leaves off the smooth field: the
+    share of cells more than 10% off (dev: log light minus the field). The robust fit sets such cells aside, which
+    is right for a thumb's shade or a pencil mark, and for other things that lie along the work: a sheet's margin
+    outside a boundary drawn too tight, the frame's cast shadow, another surface below it. A shadow that crosses the
+    work differs from all of those: it shows on at least two sides, and near the work as well as further off, so the
+    smaller of the two shares counts. reach: half the work's width and height in the coordinates uv."""
+    off = np.abs(dev) > 0.1
+    beside = np.where(side % 2 == 0, np.abs(uv[:, 0]) <= reach[0], np.abs(uv[:, 1]) <= reach[1])
+    if sum(off[beside & (side == s)].mean() > 0.1 for s in range(4) if (beside & (side == s)).any()) < 2:
+        return 0.0
+    away = np.maximum(np.abs(uv[:, 0]) - reach[0], np.abs(uv[:, 1]) - reach[1])
+    far = np.zeros(len(uv), bool)
+    for s in range(4):
+        k = side == s
+        if k.any():
+            far[k] = away[k] > np.median(away[k])
+    return float(min(off[far].mean(), off[~far].mean())) if far.any() else float(off.mean())
+
+
 def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn):
     """Decide the light field, colour gains and exposure from the evidence (positions uv in work rectangle
     coordinates; grid_uv covers the work). Returns (field, gains, exposure, light report, colour report); field is
@@ -1735,6 +1771,8 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
             pred, model, s_res, inl = _light_field(xy, np.log(Y), side, top=1, low=low)
             fw = np.exp(pred(grid_uv))
     fe = np.exp(pred(xy))
+    dev = np.log(Y / fe)
+    astray = _astray(xy, dev - np.median(dev[inl]), side, np.abs(grid_uv).max(0) / 0.96)
     rng = float((fw.max() - fw.min()) / fw.mean())
     cov = len(set(side[inl].tolist()))
     vb = _spread(Y[inl])
@@ -1756,6 +1794,15 @@ def _light_colour(evid, kind, grid_uv, light, color, strict, camera_photo, warn)
         lrep["why"] = "--light off"
     elif cov < 3:
         lrep["why"] = "evidence on only %d side(s) of the work" % cov
+    elif astray > 0.05:
+        # more than blemishes: the shadow's cells dropped out as outliers, and the rest would get a dome of light
+        # that was never there
+        lrep["why"] = "a smooth correction cannot follow this light (%.0f%% of the %s is more than 10%% off it)" % (
+            100 * astray, "margin or mat" if kind == "margin" else "wall or table")
+        warn("a shadow or a patch of light with a hard edge lies across the work (%.0f%% of the %s round it is "
+             "clearly darker or lighter than the rest); a smooth correction cannot remove it, so the light was left "
+             "as photographed. Reshoot in even, indirect light with nothing casting a shadow"
+             % (100 * astray, "margin or mat" if kind == "margin" else "wall or table"))
     elif rng < need or rng < (6 if strict else 5) * s_res:
         lrep["why"] = "already even (%.0f%% across the work, noise %.1f%%)" % (100 * rng, 100 * s_res)
     elif fw.max() / fw.min() > 4.0:
