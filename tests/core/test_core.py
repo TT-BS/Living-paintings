@@ -388,6 +388,17 @@ class PhotoLight(unittest.TestCase):
         self.assertTrue(rep["frame"]["removed"])
         self.assertFalse(rep["color"]["applied"])
 
+    def test_a_plain_border_in_a_whole_camera_frame_is_not_the_works_paper(self):
+        # a painting whose edges fade into the wall, under a lamp: not found, so the photo is left alone and says why
+        wall, fade = (0.905, 0.902, 0.893), np.zeros((400, 560))
+        fade[70:-70, 70:-70] = 1
+        fade = ndi.gaussian_filter(fade, 14)[..., None]
+        code, rep = self._rectify(wall, [], _painting(400, 560) * fade + np.array(wall) * (1 - fade),
+                                  light=lambda x, y: 0.95 - 0.35 * x, phone=True)
+        self.assertEqual(code, 4)
+        self.assertFalse(rep["color"]["applied"] or rep["light"]["applied"])
+        self.assertTrue(any("plain border" in w for w in rep["warnings"]), rep["warnings"])
+
 
 class Photo(unittest.TestCase):
     def test_spline_in_bands_equals_the_whole(self):

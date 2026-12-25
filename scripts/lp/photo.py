@@ -1635,6 +1635,15 @@ def _plausible(q, min_area, W, H):
     return max(s[0], s[2]) <= 3 * min(s[0], s[2]) and max(s[1], s[3]) <= 3 * min(s[1], s[3])
 
 
+def _whole_frame(cam, W, H):
+    """Whether the picture is still the whole frame a camera recorded (camera data, no sign of a crop, one of the
+    shapes cameras record). Hardly anybody frames a sheet exactly to the edges of a photo by hand, so a plain border
+    all round such a photo is taken as wall or table round the work, not as the work's own paper margin."""
+    shape = max(W, H) / float(min(W, H))
+    return bool(cam["camera_photo"] and not cam["focal_note"] and
+                any(abs(shape - r) <= 0.015 * r for r in (1.0, 4 / 3.0, 3 / 2.0, 16 / 9.0)))
+
+
 def _square_on(q):
     """Every side within 1.5 degrees of horizontal or vertical: no perspective and no turn to undo. In a picture
     without camera data that is a shape painted inside a flat picture, or a flat scan with its paper margin."""
@@ -2121,6 +2130,11 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         unsure = next((c for c in cands if c["conf"] >= 0.15 and 0.15 <= c["area"] <= 0.9), None)
         if unsure:
             evid, kind, wit = None, "none", None
+    walled = whole and found is None and evid is not None and _whole_frame(cam, W, H)
+    if walled:
+        # no boundary at all in a whole camera frame: the plain border is the wall or table, and the work somewhere
+        # inside it was not found; correcting the photo by it would hand back the wall, recoloured, as the work
+        evid, kind, wit = None, "none", None
 
     # ---- 4. lens
     k1 = 0.0
@@ -2272,6 +2286,13 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
                         "work, pass its corners.")
                 warn("the work's boundary was found only faintly, so nothing was corrected; check the first of the "
                      "alternatives and pass it as --corners if it fits")
+            elif walled:
+                hint = (" The photo has a plain border all round, which in a whole camera frame is the wall or table, "
+                        "not the work's own margin, so light and colour were not measured against it. If the sheet "
+                        "does fill the photo, pass the photo's own four corners as --corners.")
+                warn("the work was not found in the photo, so nothing was corrected: the plain border all round is "
+                     "taken as wall or table, not as the work's own paper margin. Pass the work's corners with "
+                     "--corners (the photo's own four corners if the sheet fills it)")
             for c in (cands[:3] if cam["camera_photo"] and not unsure else []):     # a flat picture's painted lines are no hint
                 sups = [sd["support"] for sd in c["ref"]["sides"]]
                 q_ = c["quad"]
@@ -2300,7 +2321,9 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
             return done(4, "no artwork boundary found with confidence: kept as it is.%s If this is a photo of a "
                            "painting, pass --corners \"x,y;x,y;x,y;x,y\" (top-left, top-right, bottom-right, "
                            "bottom-left), or reshoot with some wall or table showing round it" % hint)
-        return done(4, "the artwork fills the whole picture and its light is even: nothing to correct")
+        return done(4, "the artwork fills the whole picture and its light is even: nothing to correct" if evid is not None
+                    else "the artwork fills the whole picture and has no plain paper margin all round to measure its "
+                         "light and colour by: kept as it is")
 
     # ---- 7. resample and correct, in linear light, at most max_side px on the longer side
     gl = np.ones(3, np.float32) if gains is None else gains.astype(np.float32)
