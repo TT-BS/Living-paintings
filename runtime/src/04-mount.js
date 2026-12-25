@@ -13,6 +13,14 @@ LP.loadImage = function (src, signal) {
   });
 };
 LP.instances = [];
+/* Browsers keep only so many WebGL contexts (16 on a desktop, 8 on Android) and drop the oldest one beyond that, which
+   may be the picture being looked at. So once this many are held, one that has been out of sight longest gives its own up. */
+LP.MAX_LIVE = 6;
+LP.live = function () { return LP.instances.filter(function (p) { return p.world.G; }).length; };
+LP.makeRoom = function () {
+  var spare = LP.instances.filter(function (p) { return p.world.G && p.outOfSight(); }).sort(function (a, b) { return a.leftAt - b.leftAt; });
+  while (spare.length && LP.live() >= LP.MAX_LIVE) spare.shift().park();
+};
 LP.IMAGE_AWAY = '-99999px -99999px';
 /* Opt-in authored quiet windows. A declaration is not an inferred pose detector. */
 LP.restContract = function (scene) {
@@ -64,10 +72,10 @@ LP.mount = function (target, scene, opts) {
     pointer: { x: W / 2, y: H / 2, nx: 0, ny: 0, active: 0, want: 0, last: -9, vx: 0, vy: 0 },
     ripples: [], scroll: 0, events: []
   };
-  var inst = { world: world, canvas: canvas, fallback: fallback, playing: false, ready: null, reduced: !!(mq && mq.matches), scripted: false, disposed: false, error: null, renders: 0, resting: false, restUntil: null, restChecks: 0, restDeclines: 0 };
+  var inst = { world: world, canvas: canvas, fallback: fallback, playing: false, ready: null, reduced: !!(mq && mq.matches), scripted: false, disposed: false, error: null, renders: 0, resting: false, restUntil: null, restChecks: 0, restDeclines: 0, leftAt: 0 };
   LP.instances.push(inst); el.__livingPicture = inst;
   var G = null, raf = 0, lastNow = 0, acc = 0, visible = !document.hidden, onscreen = true, userPaused = opts.autoplay === false, btn = null;
-  var generation = 0, pending = null, controller = null, removers = [], lost = false, io = null, printing = false;
+  var generation = 0, pending = null, controller = null, removers = [], lost = false, io = null, parked = false, printing = false;
   var STEP = 1 / 60;
   var sleep = null, restTimer = 0, restTicket = 0, restBlockedUntil = -1;
   function listen(target, name, fn, options) { target.addEventListener(name, fn, options); removers.push(function () { target.removeEventListener(name, fn, options); }); }
@@ -183,6 +191,25 @@ LP.mount = function (target, scene, opts) {
     }
     G = null; world.G = null; world.layers = []; world.byId = {}; world.order = [];
   }
+  // Give the WebGL context itself back at once; waiting for the garbage collector can cost another picture its context.
+  // A lost context cannot be used again, so our own canvas is exchanged for a fresh one. A page's own canvas keeps its context.
+  function releaseContext(last) {
+    var ext = G && canvas !== el && G.gl.getExtension('WEBGL_lose_context');
+    releaseGraphics();
+    if (!ext) return;
+    var old = canvas;
+    if (!last) {
+      inst.canvas = canvas = old.cloneNode(false); if (old.parentNode) old.parentNode.replaceChild(canvas, old);
+      if (io) { io.unobserve(old); io.observe(canvas); }
+    }
+    ext.loseContext();
+  }
+  // Out of sight and over the limit: only the still picture and the decoded images are kept.
+  inst.outOfSight = function () { return !!G && !onscreen && !inst.scripted && canvas !== el; };
+  inst.park = function () { if (!inst.outOfSight()) return; clearRest(); stop(); still(); releaseContext(); reset(); parked = true; };
+  function unpark() {
+    if (parked) try { reset(); build(inst.images); } catch (error) { releaseContext(); fail(error); }
+  }
   function fail(error) { inst.error = error; clearRest(); stop(); still(); status(); if (opts.onError) opts.onError(error); else if (root.console) root.console.warn(error); }
   function reset() {
     clearRest(); restBlockedUntil = -1;
@@ -197,7 +224,7 @@ LP.mount = function (target, scene, opts) {
   }
   function rewind() { reset(); if (G) { world.order.forEach(function (L) { L.build(); }); if (typeof scene.setup === 'function') scene.setup(world, LP); } }
   function build(images) {
-    releaseGraphics(); G = LP.GL(canvas);
+    parked = false; releaseGraphics(); LP.makeRoom(); G = LP.GL(canvas);
     if (!G) throw new Error('living-picture: WebGL unavailable');
     world.G = G;
     scene.layers.forEach(function (d, i) { var L = new LP.Layer(d, world, images[i]); world.layers.push(L); world.byId[L.id] = L; });
@@ -421,6 +448,7 @@ LP.mount = function (target, scene, opts) {
     if (inst.playing && !inst.disposed) raf = requestAnimationFrame(loop);
   }
   function wake() {
+    if (parked && onscreen && visible && !userPaused && !inst.reduced && !inst.disposed) unpark();
     var should = !inst.disposed && !lost && !inst.error && !userPaused && visible && onscreen && !inst.reduced && !!G && !inst.scripted;
     try {
       if (!should) {
@@ -462,12 +490,14 @@ LP.mount = function (target, scene, opts) {
   inst.gust = function (o) { if (!inst.disposed && G && !inst.reduced && interruptRest()) return world.wind.gust(o); };
   inst.ripple = function (x, y, s) { if (!inst.disposed && G && !inst.reduced && interruptRest()) world.ripple(x, y, s); };
   inst.seek = function (t, script) {
+    unpark();
     if (inst.disposed || !G || inst.reduced || lost) { still(); return world.time; }
     if (!Number.isFinite(t) || t < 0) throw new Error('living-picture: seek time must be finite and nonnegative');
     clearRest(); inst.scripted = true; wake(); rewind(); inst.script = script || null;
     return inst.advance(t);
   };
   inst.advance = function (dt, deferRender) {
+    unpark();
     if (inst.disposed || !G || inst.reduced || lost) { still(); return world.time; }
     if (!Number.isFinite(dt) || dt < 0) throw new Error('living-picture: advance must be finite and nonnegative');
     clearRest(); inst.scripted = true; stop();
@@ -510,7 +540,7 @@ LP.mount = function (target, scene, opts) {
     inst.disposed = true; userPaused = true; clearRest(); stop(); still(); cancelLoad();
     removers.splice(0).forEach(function (remove) { remove(); });
     if (io) { io.disconnect(); io = null; }
-    releaseGraphics(); inst.images = null;
+    parked = false; releaseContext(true); inst.images = null;
     var ii = LP.instances.indexOf(inst); if (ii >= 0) LP.instances.splice(ii, 1);
     if (el.__livingPicture === inst) { delete el.__livingPicture; delete el.__lp; }
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
@@ -551,7 +581,7 @@ LP.mount = function (target, scene, opts) {
   // A finger that comes down may be about to scroll the page: it counts as a touch of the picture once it lifts where it came down.
   var finger = null;
   function onDown(e) {
-    if (e.button > 0) return;
+    if (e.target !== canvas || e.button > 0) return;
     if (e.pointerType === 'touch') finger = { id: e.pointerId, x: e.clientX, y: e.clientY }; else pokeAt(e);
   }
   function onUp(e) {
@@ -611,26 +641,36 @@ LP.mount = function (target, scene, opts) {
     });
     pending = loads.then(function (images) {
       if (inst.disposed || inst.reduced || lost || ticket !== generation) return inst;
-      inst.images = images; inst.error = null; reset(); build(images); render(); still(); wake(); return inst;
+      inst.images = images; inst.error = null; reset();
+      if (!onscreen && !inst.scripted && canvas !== el && LP.live() >= LP.MAX_LIVE) { parked = true; still(); wake(); return inst; }      // built once it comes near the screen
+      build(images); render(); still(); wake(); return inst;
     }).catch(function (error) {
       if (inst.disposed || inst.reduced || ticket !== generation || error.name === 'AbortError') return inst;
-      releaseGraphics(); fail(error); throw error;
+      releaseContext(); fail(error); throw error;
     }).finally(function () { if (ticket === generation) { pending = null; controller = null; } });
     return pending;
   }
-  function onLost(e) { e.preventDefault(); if (inst.disposed) return; lost = true; clearRest(); stop(); still(); status(); cancelLoad(); releaseGraphics(); }
-  function onRestored() { if (inst.disposed) return; lost = false; inst.ready = initialize(); inst.ready.catch(function () {}); }
-  listen(canvas, 'webglcontextlost', onLost); listen(canvas, 'webglcontextrestored', onRestored);
-  listen(window, 'pointermove', onMove, { passive: true }); listen(canvas, 'pointerdown', onDown, { passive: true });
+  function onLost(e) { if (e.target !== canvas) return; e.preventDefault(); if (inst.disposed) return; lost = true; clearRest(); stop(); still(); status(); cancelLoad(); releaseGraphics(); }
+  function onRestored(e) { if (e.target !== canvas || inst.disposed) return; lost = false; inst.ready = initialize(); inst.ready.catch(function () {}); }
+  // on the container, in the capture phase: the canvas in it can be exchanged
+  listen(el, 'webglcontextlost', onLost, true); listen(el, 'webglcontextrestored', onRestored, true);
+  listen(window, 'pointermove', onMove, { passive: true }); listen(el, 'pointerdown', onDown, { passive: true });
   listen(window, 'pointerup', onUp, { passive: true }); listen(window, 'pointercancel', onUp, { passive: true });
   listen(window, 'beforeprint', onPrint); listen(window, 'afterprint', onPrint);
   listen(window, 'scroll', onScroll, { passive: true }); listen(window, 'resize', onScroll, { passive: true }); onScroll(); listen(document, 'visibilitychange', onVis);
-  if (typeof IntersectionObserver === 'function') { io = new IntersectionObserver(function (en) { if (inst.disposed) return; onscreen = !!(en[0] && en[0].isIntersecting); wake(); }, { rootMargin: '80px' }); io.observe(canvas); }
+  if (typeof IntersectionObserver === 'function') {
+    var r0 = canvas.getBoundingClientRect(); onscreen = r0.width > 0 && r0.bottom > -80 && r0.top < window.innerHeight + 80;      // until the observer reports
+    io = new IntersectionObserver(function (en) {
+      var last = en[en.length - 1]; if (inst.disposed || last.target !== canvas) return;
+      if (onscreen && !last.isIntersecting) inst.leftAt = performance.now();
+      onscreen = last.isIntersecting; wake();
+    }, { rootMargin: '80px' }); io.observe(canvas);
+  }
   if (mq) {
     var onMq = function () {
       if (inst.disposed) return;
       inst.reduced = mq.matches;
-      if (inst.reduced) { clearRest(); stop(); still(); cancelLoad(); releaseGraphics(); inst.images = null; reset(); }
+      if (inst.reduced) { clearRest(); stop(); still(); cancelLoad(); parked = false; releaseContext(); inst.images = null; reset(); }
       else { inst.ready = initialize(); inst.ready.catch(function () {}); }
       wake();
     };
