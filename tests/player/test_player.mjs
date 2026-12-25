@@ -47,6 +47,7 @@ const art = (id, style) => `<div id="${id}" style="${style || 'width:240px'}"><i
 
 const pages = [];      // [html, headers], served as /0, /1, ...
 const server = http.createServer((q, r) => {
+  if (q.url === '/never') return;      // an image that is still loading
   const js = { '/player.js': player, '/fixture.js': fixture, '/start.js': 'LivingPicture.lib.FS = ownShader; var P = mount("#a");' }[q.url], [html, headers] = pages[q.url.slice(1)] || [];
   r.writeHead(js || html ? 200 : 500, { 'content-type': js ? 'text/javascript' : 'text/html', ...headers }); r.end(js || html);
 });
@@ -90,25 +91,72 @@ async function open(html, setup, headers) {
 function equal(got, want, what) { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`); }
 
 const tests = {
-  'the moving picture covers exactly the image, whatever the page does with it': async () => {
+  'the moving picture covers exactly the image, and its button sits in the corner, whatever the page does with it': async () => {
     const layouts = {
       figure: '<figure id="figure" style="margin:20px;padding:15px;width:300px;border:1px solid"><img style="width:100%;display:block"><figcaption>Two<br>lines</figcaption></figure>',
       cover: '<div id="cover" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:cover;object-position:20% 50%"></div>',
       contain: '<div id="contain" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:contain"></div>',
       centred: '<div id="centred" style="width:500px;height:100px;text-align:center"><img style="max-height:100%"></div>',
-      framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>' };
-    const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1200, deviceScaleFactor: 1, mobile: false }));
+      framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>',
+      oval: '<div id="oval" style="width:300px"><img style="width:100%;height:200px;box-sizing:border-box;border:10px solid;border-radius:50%;display:block"></div>',
+      link: '<p>Text <a id="link" href="#x"><img style="width:240px"></a> goes on</p>',
+      cell: '<div id="cell"><table style="border-collapse:collapse"><tr><td style="border:6px solid">x</td><td style="border:6px solid;padding:13px"><img style="width:200px"></td></tr></table></div>' };
+    const corner = { framed: '20px', oval: '140px 90px' };      // of the border box less the border; percentages are of each side
+    const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1600, deviceScaleFactor: 1, mobile: false }));
     for (const k in layouts) {
-      const [edge, img, canvas, look] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
-        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition]; p.pause(); return r`);
-      const [x, y, w, h] = img.split(',').map(Number);
-      equal([canvas, look], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true], k);
+      const [edge, img, canvas, look, round, button, smaller] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
+        function button() { var q = i.getBoundingClientRect(), b = document.querySelector('#${k} button').getBoundingClientRect(); return [q.right - b.right, q.bottom - b.bottom].map(Math.round); }
+        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition, c.borderTopLeftRadius, button()], width = i.style.width;
+        p.pause(); i.style.width = '150px'; await frames(3); r.push(button()); i.style.width = width; return r`).catch((e) => { throw new Error(k + ': ' + e.message); });
+      const [x, y, w, h] = img.split(',').map(Number), inset = [edge + 8, edge + 8];
+      equal([canvas, look, round, button, smaller], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true, corner[k] || '0px', inset, inset], k);
     }
     await t.close();
   },
-  'a link around the image and a title over it keep working': async () => {
-    const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div>'));
-    equal(await t.run(`var p = mount('#a'); await until(() => shows(p) === 'motion'); return [document.elementFromPoint(120, 80).closest('a') !== null, document.elementFromPoint(5, 5).id]`), [true, 'h'], 'link, title'); await t.close();
+  'a link around the image, a title over it and the image\'s own clicks and hover keep working': async () => {
+    const t = await open(page('<div id="a" style="width:240px"><a href="#there"><img style="width:100%;display:block"></a><h1 id="h" style="position:absolute;left:0;top:0;margin:0">Hi</h1></div><a id="l" href="#gone"><img style="width:240px"></a>'));
+    const click = async (x, y) => { for (const type of ['mousePressed', 'mouseReleased']) await t.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 }); };
+    await t.run(`window.p = mount('#a'); window.clicks = 0; p.fallback.onclick = () => clicks++; await until(() => shows(p) === 'motion')`); await click(120, 80); await click(5, 5);
+    equal(await t.run(`return [clicks, p.world.events.filter((e) => e.type === 'tap').length, location.hash, document.elementFromPoint(5, 5).id, document.elementFromPoint(120, 80).matches('img')]`), [1, 1, '#there', 'h', true], 'one click on image, picture and link, none through the title');
+    await t.run(`location.hash = ''`);
+    equal(await t.run(`p = mount('#l'); await until(() => shows(p) === 'motion'); document.querySelector('#l button').click(); return [p.playing, location.hash]`), [false, ''], 'the button in a link pauses and does not follow it'); await t.close();
+  },
+  'page rules that count neighbours, or style every child, notice neither canvas nor button': async () => {
+    const rules = { next: 'img + p { padding: 9px; color: red }', over: 'img + p { position: absolute; left: 0; bottom: 0 }', owl: '> * + * { margin-top: 20px } img + p { color: red }',
+      later: '> :not([hidden]) ~ :not([hidden]) { margin-top: 20px }', last: '> * { margin: 0 0 20px } > :last-child { margin-bottom: 0 }', notlast: '> :not(:last-child) { margin-bottom: 20px }',
+      nth: '> :nth-child(2) { color: red }', each: '> *, canvas, button { margin: 9px; max-width: 80%; min-height: 40px; border: 3px solid }' };
+    const css = Object.entries(rules).map(([k, r]) => r.split('}').slice(0, -1).map((x) => `.${k} ${x.trim().replace(/, (\w)/g, `, .${k} $1`)} }`).join('')).join('\n');
+    const body = Object.keys(rules).map((k) => `<div class="${k}" style="position:relative;width:200px"><img><p>One</p><p>Two</p></div><div class="${k}" style="width:200px;display:flow-root"><img></div>`).join('');
+    const t = await open(page(body, 'p { margin: 0 } img { width: 100%; display: block } ' + css), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 6000, deviceScaleFactor: 1, mobile: false }));
+    const [moved, places] = await t.run(`var all = [...document.querySelectorAll('div')], own = all.concat(...all.map((d) => [...d.children])), seen = () => own.map((e) => box(e) + getComputedStyle(e).color), was = seen(), changed = (when) => { var now = seen(); return own.filter((e, i) => now[i] !== was[i]).map((e) => when + ' ' + e.parentNode.className + ' ' + e.tagName); };
+      var ps = all.map((d) => mount(d)), out = changed('mounted');
+      var off = ps.map((p) => { var c = box(p.canvas), i = p.fallback, r = i.getBoundingClientRect(), b = parseFloat(getComputedStyle(i).borderLeftWidth), a = i.closest('div').querySelector('button').getBoundingClientRect(); return c === [r.x + b, r.y + b, r.width - 2 * b, r.height - 2 * b].map(Math.round).join() && Math.abs(r.right - b - 8 - a.right) < 1 && a.width === 30 && a.height === 30; });
+      all.forEach((d) => LivingPicture.unmount(d)); return [out.concat(changed('unmounted')), off.every(Boolean)]`);
+    equal([moved, places], [[], true], 'moved or restyled, canvas on the image and button in its corner'); await t.close();
+  },
+  'a zoom on hover, a fade, a mask, a layer order, another crop: the moving picture does what the image does': async () => {
+    const t = await open(page('<div id="a" style="width:240px;margin:40px"><img style="width:100%;display:block"></div><div id="b" style="width:240px;height:160px;isolation:isolate"><img style="position:absolute;width:100%;height:100%;z-index:-1"><p id="t">Title</p></div>'
+      + '<div id="c" style="width:200px"><img style="width:100%;display:block"></div><div id="d" style="height:900px"><img style="position:fixed;left:400px;top:30px;width:120px"></div>',
+      '#a img { transition: all .4s } #a img.on { transform: rotate(4deg); scale: 1.2; opacity: .5; mix-blend-mode: multiply; clip-path: circle(30%); filter: sepia(1) } p { margin: 0 } @media (max-width: 500px) { #c img { object-position: 0 0 } }'));
+    equal(await t.run(`window.p = mount('#a'); window.q = mount('#c'); var i = p.fallback, c = p.canvas, s = getComputedStyle(i), k = getComputedStyle(c), out = []; await until(() => shows(p) + shows(q) === 'motionmotion');
+      function same() { return box(c) === box(i) && ['opacity', 'mixBlendMode', 'clipPath', 'filter', 'transform', 'scale'].every((n) => s[n] === k[n]); }
+      p.pause(); out.push(shows(p)); p.play(); await until(() => shows(p) === 'motion'); i.className = 'on'; await frames(1); var eased = i.getAnimations(); out.push(eased.length); eased.forEach((e) => e.finish()); await frames(3); out.push(box(i) !== '40,40,240,160' && same()); i.className = ''; return out`), ['image', 4, true], 'paused at once, properties eased by the page, followed');
+    equal(await t.run(`var b = mount('#b'), d = mount('#d'); await until(() => b.renders > 1 && d.renders > 1); document.querySelector('#d canvas').style.pointerEvents = 'auto'; var out = [getComputedStyle(b.canvas).zIndex, document.elementFromPoint(5, document.querySelector('#t').getBoundingClientRect().y + 5).id, box(d.canvas) === box(d.fallback)]; scrollTo(0, 300); await frames(3); out.push(box(d.canvas) === box(d.fallback), box(d.canvas).slice(0, 7)); scrollTo(0, 0); return out`), ['-1', 't', true, true, '400,30,'], 'behind the title, fixed to the window');
+    equal(await t.run(`q.fallback.src = paint(100, 100, ground); await until(() => box(q.fallback).endsWith('200,200')); await frames(3); return [box(q.canvas) === box(q.fallback), getComputedStyle(q.canvas).objectFit]`), [true, 'cover'], 'a square crop');
+    await t.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 500, deviceScaleFactor: 1, mobile: false });
+    equal(await t.run(`return await until(() => getComputedStyle(q.canvas).objectPosition === '0px 0px')`), true, 'its position on a small screen'); await t.close();
+  },
+  'round wrappers, strips that scroll, closed tabs, slow images, text in the same grid cell': async () => {
+    const t = await open(page('<div id="round" style="width:240px"><div style="overflow:hidden;border-radius:50px"><img style="width:100%;display:block"></div></div><div id="strip" style="width:200px"><div style="overflow:auto"><img style="width:300px;display:block"></div></div>'
+      + '<div id="tab" style="display:none"><div id="wide"><img style="width:120px;display:block"></div></div><div id="slow" style="width:200px"><img style="width:100%;display:block"><p>Caption</p></div><div id="cell" style="display:grid;width:90px"><img style="grid-area:1/1;width:100%"><p id="t" style="grid-area:1/1;margin:0">Title</p></div>',
+      ''), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 900, deviceScaleFactor: 1, mobile: false }));
+    equal(await t.run(`var $ = (s) => document.querySelector(s), out = {}, late = new Image(); late.src = '/never'; $('#slow img').replaceWith(late); var styles = () => [...document.body.querySelectorAll('*')].map((e) => e.tagName + e.style.cssText).join(), was = styles();
+      var [a, b, c, d, e] = ['#round', '#strip', '#wide', '#slow', '#cell'].map((s) => mount(s)); await until(() => shows(a) + shows(b) + shows(e) === 'motionmotionmotion');
+      [a, b, c, d, e].forEach((p) => { p.canvas.style.pointerEvents = 'auto'; }); out.round = [[5, 5], [120, 80]].map((p) => document.elementFromPoint(...p) === a.canvas);
+      $('#strip div').scrollLeft = 70; await frames(3); out.strip = box(b.canvas) === box(b.fallback) && box(b.canvas).startsWith('-70'); await d.ready; await frames(3); out.slow = d.canvas.offsetHeight;
+      $('#tab').style.display = ''; await until(() => shows(c) === 'motion'); out.tab = $('#wide').offsetHeight; var r = $('#t').getBoundingClientRect(); out.cell = document.elementFromPoint(r.x + 5, r.y + 5).id;
+      [a, b, c, d, e].forEach((p) => p.destroy()); $('#tab').style.display = 'none'; out.clean = styles() === was; return out`),
+    { round: [false, true], strip: true, slow: 0, tab: 80, cell: 't', clean: true }, 'cut off, scrolled along, canvas height, container height, on top, styles after unmounting'); await t.close();
   },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
@@ -151,12 +199,14 @@ const tests = {
       function hide(h) { Object.defineProperty(document, 'hidden', { configurable: true, get: () => h }); document.dispatchEvent(new Event('visibilitychange')); }
       await away(() => hide(true), () => hide(false)); await away(() => scrollTo(0, 3000), () => scrollTo(0, 0)); return out`), [true, true, true, true], 'idle, no jump'); await t.close();
   },
-  'many pictures on a page: those in view always play': async () => {
+  'many pictures on a page: those in view always play, those scrolled past are not built again': async () => {
     const ids = Array.from({ length: 9 }, (_, i) => 'm' + i), t = await open(page(ids.map((i) => art(i, 'width:240px;margin:0 0 60px')).join('')));
     equal(await t.run(`var ps = ${JSON.stringify(ids)}.map((i) => mount('#' + i)), out = []; await Promise.all(ps.map((p) => p.ready));
       function seen() { return ps.filter((p) => { var r = p.canvas.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }); }
       for (var y of [0, 99999, 0]) { scrollTo(0, y); await reported(); out.push(await until(() => seen().length > 1 && seen().every((p) => p.playing && shows(p) === 'motion')), ps.filter((p) => p.world.G).length <= 6); }
-      return out.concat(ps.filter((p) => p.error).length)`), [...Array(6).fill(true), 0], 'in view, contexts held'); await t.close();
+      LivingPicture.lib.LINGER = 700; var held = ps.map((p) => p.world.G), same = () => ps.every((p, i) => p.world.G === held[i]);
+      for (y of [500, 1000, 99999]) { scrollTo(0, y); await reported(); await frames(2); } out.push(same()); scrollTo(0, 800); await until(() => seen().length > 1 && seen().every((p) => shows(p) === 'motion')); out.push(!same());
+      return out.concat(ps.filter((p) => p.error).length)`), [...Array(8).fill(true), 0], 'in view, contexts held; none built on the way, then built'); await t.close();
   },
   'mounting and unmounting over and over leaves nothing behind': async () => {
     const t = await open(page(art('keep') + '<div id="slot"><img style="width: 240px;"></div>'));
