@@ -130,6 +130,18 @@ const tests = {
       all.forEach((d) => LivingPicture.unmount(d)); return [out.concat(changed('unmounted')), off.every(Boolean)]`);
     equal([moved, places], [[], true], 'moved or restyled, canvas on the image and button in its corner'); await t.close();
   },
+  'a zoom on hover, a fade, a mask, a layer order, another crop: the moving picture does what the image does': async () => {
+    const t = await open(page('<div id="a" style="width:240px;margin:40px"><img style="width:100%;display:block"></div><div id="b" style="width:240px;height:160px;isolation:isolate"><img style="position:absolute;width:100%;height:100%;z-index:-1"><p id="t">Title</p></div>'
+      + '<div id="c" style="width:200px"><img style="width:100%;display:block"></div><div id="d" style="height:900px"><img style="position:fixed;left:400px;top:30px;width:120px"></div>',
+      '#a img { transition: all .4s } #a img.on { transform: rotate(4deg); scale: 1.2; opacity: .5; mix-blend-mode: multiply; clip-path: circle(30%); filter: sepia(1) } p { margin: 0 } @media (max-width: 500px) { #c img { object-position: 0 0 } }'));
+    equal(await t.run(`window.p = mount('#a'); window.q = mount('#c'); var i = p.fallback, c = p.canvas, s = getComputedStyle(i), k = getComputedStyle(c), out = []; await until(() => shows(p) + shows(q) === 'motionmotion');
+      function same() { return box(c) === box(i) && ['opacity', 'mixBlendMode', 'clipPath', 'filter', 'transform', 'scale'].every((n) => s[n] === k[n]); }
+      p.pause(); out.push(shows(p)); p.play(); await until(() => shows(p) === 'motion'); i.className = 'on'; await frames(1); var eased = i.getAnimations(); out.push(eased.length); eased.forEach((e) => e.finish()); await frames(3); out.push(box(i) !== '40,40,240,160' && same()); i.className = ''; return out`), ['image', 4, true], 'paused at once, properties eased by the page, followed');
+    equal(await t.run(`var b = mount('#b'), d = mount('#d'); await until(() => b.renders > 1 && d.renders > 1); document.querySelector('#d canvas').style.pointerEvents = 'auto'; var out = [getComputedStyle(b.canvas).zIndex, document.elementFromPoint(5, document.querySelector('#t').getBoundingClientRect().y + 5).id, box(d.canvas) === box(d.fallback)]; scrollTo(0, 300); await frames(3); out.push(box(d.canvas) === box(d.fallback), box(d.canvas).slice(0, 7)); scrollTo(0, 0); return out`), ['-1', 't', true, true, '400,30,'], 'behind the title, fixed to the window');
+    equal(await t.run(`q.fallback.src = paint(100, 100, ground); await until(() => box(q.fallback).endsWith('200,200')); await frames(3); return [box(q.canvas) === box(q.fallback), getComputedStyle(q.canvas).objectFit]`), [true, 'cover'], 'a square crop');
+    await t.send('Emulation.setDeviceMetricsOverride', { width: 480, height: 500, deviceScaleFactor: 1, mobile: false });
+    equal(await t.run(`return await until(() => getComputedStyle(q.canvas).objectPosition === '0px 0px')`), true, 'its position on a small screen'); await t.close();
+  },
   'mounted before it is in the page, or while hidden': async () => {
     const t = await open(page('<div id="w" style="display:none">' + art('b') + '</div>'));
     equal(await t.run(`var d = document.createElement('div'); d.style.width = '240px'; d.innerHTML = '<img style="width:100%;display:block">'; d.firstChild.src = picture;

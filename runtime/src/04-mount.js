@@ -24,6 +24,11 @@ LP.makeRoom = function () {
 /* Milliseconds in view before a picture that gave its context up is built again: one that is scrolled past is not. */
 LP.LINGER = 150;
 LP.IMAGE_AWAY = '-99999px -99999px';
+/* What the page does to the image, it does to the moving picture too: a zoom on hover, a fade, a mask. */
+LP.FOLLOWED = ['transform', 'translate', 'scale', 'rotate', 'filter', 'mixBlendMode', 'clipPath', 'mask'];
+/* "transition: all", less the object-position that the player moves. */
+LP.TRANSITIONS = 'opacity, transform, translate, scale, rotate, filter, box-shadow, clip-path, width, height, max-width, max-height, margin, padding, border, border-radius, ' +
+  'outline, background-color, top, right, bottom, left';
 /* Opt-in authored quiet windows. A declaration is not an inferred pose detector. */
 LP.restContract = function (scene) {
   if (scene.rest == null) return [];
@@ -79,8 +84,9 @@ LP.mount = function (target, scene, opts) {
     if (canvas === el) box.insertBefore(fallback, canvas); else if (!made) box.appendChild(fallback);
   }
   if (!fallback) throw new Error('living-picture: provide the original fallback img, or options.original');
-  var given = { position: fallback.style.objectPosition, transition: fallback.style.transition }, ownsPosition = false, ownsRatio = '';
-  fallback.style.transition = 'none';        // a page's "transition: all" would slide the image back in after a pause
+  var given = { position: fallback.style.objectPosition, transition: fallback.style.transitionProperty }, ownsPosition = false, ownsRatio = '';
+  // a page's "transition: all" would slide the image back in after a pause
+  fallback.style.transitionProperty = (getComputedStyle(fallback).transitionProperty || 'all').replace(/\ball\b/, LP.TRANSITIONS).replace(/object-position/, '--none');
   if (canvas !== el) {
     if (/^(static)?$/.test(getComputedStyle(el).position)) { el.style.position = 'relative'; ownsPosition = true; }      // '' while not in the page yet
     if (!el.style.aspectRatio && !(el.clientHeight > 4)) { el.style.aspectRatio = W + ' / ' + H; ownsRatio = el.style.aspectRatio; }
@@ -113,8 +119,8 @@ LP.mount = function (target, scene, opts) {
   function still() { canvas.style.transition = 'none'; canvas.style.opacity = '0'; fallback.style.objectPosition = given.position; away = false; }
   // The image must not show through a transparent picture, but it stays in the page: its description for screen readers,
   // its border and its shadow. So its paint is moved out of its own box instead of hiding the element.
-  function showMotion() { canvas.style.opacity = '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
-  // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and filter follow.
+  function showMotion() { canvas.style.opacity = canvas !== el && look.opacity || '1'; fallback.style.objectPosition = LP.IMAGE_AWAY; away = true; }
+  // The canvas covers the image itself, not the container, which may also hold padding or a caption. Fit, corners and the like follow.
   var look = getComputedStyle(fallback), fit = 'fill', laid = '';
   // The image's place in p, which something of ours is positioned in. The image's own offsetParent can be a table cell on the way there.
   function placeIn(p) {
@@ -124,23 +130,27 @@ LP.mount = function (target, scene, opts) {
   }
   function place() {
     if (canvas === el) return;
-    var p = canvas.offsetParent, w = fallback.offsetWidth, h = fallback.offsetHeight;
+    var c = canvas.style, fixed = look.position === 'fixed'; if (fixed !== (c.position === 'fixed')) c.position = fixed ? 'fixed' : 'absolute';
+    var p = canvas.offsetParent || fixed && document.documentElement, w = fallback.offsetWidth, h = fallback.offsetHeight;
     if (!p || !w || !h) return;
-    var at = placeIn(p), x = at[0], y = at[1];
-    var key = [x, y, w, h, p.clientWidth, p.clientHeight, look.objectFit, look.filter, look.borderTopLeftRadius].join();
+    if (away && c.opacity !== look.opacity) c.opacity = look.opacity;
+    var at = placeIn(p), x = at[0], y = at[1], followed = LP.FOLLOWED.map(function (k) { return look[k]; });
+    var key = [x, y, w, h, p.clientWidth, p.clientHeight, fallback.naturalWidth, fallback.naturalHeight, window.innerWidth, look.objectFit, look.borderTopLeftRadius, look.position, look.zIndex, look.transformOrigin].concat(followed).join();
     if (key === laid) return;
     laid = key;
-    var c = canvas.style, px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
+    var px = function (k) { return parseFloat(look[k]) || 0; }, r = fallback.getBoundingClientRect(), q = p.getBoundingClientRect();
     var fx = r.left - q.left - p.clientLeft + p.scrollLeft, fy = r.top - q.top - p.clientTop + p.scrollTop;
     // fractions of a pixel, unless a transform makes the rectangle mean something else
-    if (Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 && Math.abs(fx - x) < 1 && Math.abs(fy - y) < 1) { w = r.width; h = r.height; x = fx; y = fy; }
+    if (!fixed && Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 && Math.abs(fx - x) < 1 && Math.abs(fy - y) < 1 &&
+        !followed.slice(0, 4).some(function (v) { return v && v !== 'none'; })) { w = r.width; h = r.height; x = fx; y = fy; }
     var l = px('borderLeftWidth') + px('paddingLeft'), t = px('borderTopWidth') + px('paddingTop'), full = [w, h];
     var right = px('borderRightWidth') + px('paddingRight'), bottom = px('borderBottomWidth') + px('paddingBottom');
     x += l; y += t; w -= l + right; h -= t + bottom;
-    var whole = Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - p.clientWidth) < 1 && Math.abs(h - p.clientHeight) < 1;
+    var whole = !fixed && Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - p.clientWidth) < 1 && Math.abs(h - p.clientHeight) < 1;
     c.left = whole ? '0' : x + 'px'; c.top = whole ? '0' : y + 'px'; c.width = whole ? '100%' : w + 'px'; c.height = whole ? '100%' : h + 'px';
     if (btn) {      // in the picture's lower right corner, counted from the left and top: the container may be an inline link, which has no width
-      var b = btn.style, own = p === el ? [x - l, y - t] : placeIn(el); whole = whole && p === el;
+      var b = btn.style, own = p === el || fixed ? [x - l, y - t] : placeIn(el); whole = whole && p === el;
+      b.position = c.position;
       b.right = b.bottom = whole ? '8px' : 'auto'; b.left = whole ? 'auto' : own[0] + l + w - 38 + 'px'; b.top = whole ? 'auto' : own[1] + t + h - 38 + 'px';
     }
     // the corners of the content: those of the border box (which percentages refer to) less the border and padding beside each
@@ -150,11 +160,19 @@ LP.mount = function (target, scene, opts) {
         var v = r[i] || r[0]; return Math.max(0, (/%$/.test(v) ? parseFloat(v) / 100 * full[i] : parseFloat(v) || 0) - k[i + 1]) + 'px';
       }).join(' ');
     });
-    c.filter = look.filter === 'none' ? '' : look.filter;
+    LP.FOLLOWED.forEach(function (k, i) { if (followed[i] != null) c[k] = followed[i]; });
+    var o = look.transformOrigin.split(' '); c.transformOrigin = parseFloat(o[0]) - l + 'px ' + (parseFloat(o[1]) - t) + 'px';
+    // a z-index counts for positioned elements and for the items of a flex box or grid; the button stays above
+    var z = look.position !== 'static' || /flex|grid/.test(getComputedStyle(fallback.parentNode).display) ? look.zIndex : 'auto'; c.zIndex = z;
+    if (btn) btn.style.zIndex = Math.max(parseInt(z, 10) || 0, btn.nextElementSibling ? 1 : 0) || '';
     fit = look.objectFit || 'fill';
+    // another crop for this screen size (srcset, <picture>): the scene keeps its shape and is cropped too
+    if (fit === 'fill' && fallback.naturalWidth && Math.abs(fallback.naturalWidth / fallback.naturalHeight * H / W - 1) > 0.02) fit = 'cover';
     if (fit === 'scale-down') fit = fallback.naturalWidth > w || fallback.naturalHeight > h ? 'contain' : 'none';
     c.objectFit = fit;
-    if (!away) c.objectPosition = look.objectPosition;
+    if (away) fallback.style.objectPosition = given.position;      // the page may have another one for this screen size
+    c.objectPosition = look.objectPosition;
+    if (away) fallback.style.objectPosition = LP.IMAGE_AWAY;
   }
   // CSS pixels the whole picture takes when its box is w x h: more than the box when the page crops it (object-fit: cover)
   function shownSize(w, h) {
@@ -603,7 +621,7 @@ LP.mount = function (target, scene, opts) {
     if (canvas !== el && canvas.parentNode) canvas.parentNode.removeChild(canvas);
     if (btn && btn.parentNode) btn.parentNode.removeChild(btn);
     // The image stays, also one this mount made (the next mount here gives it its own picture): unmounting leaves no empty box.
-    void fallback.offsetWidth; fallback.style.transition = given.transition;      // settled first, so nothing slides
+    void fallback.offsetWidth; fallback.style.transitionProperty = given.transition;      // settled first, so nothing slides
     // and the container's own styles: a picture of another shape may be mounted here next
     if (ownsPosition) el.style.position = '';
     if (ownsRatio && el.style.aspectRatio === ownsRatio) el.style.aspectRatio = '';
