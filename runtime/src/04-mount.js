@@ -101,13 +101,18 @@ LP.mount = function (target, scene, opts) {
     var fx = r.left - q.left - p.clientLeft, fy = r.top - q.top - p.clientTop;
     // fractions of a pixel, unless a transform makes the rectangle mean something else
     if (Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 && Math.abs(fx - x) < 1 && Math.abs(fy - y) < 1) { w = r.width; h = r.height; x = fx; y = fy; }
-    var l = px('borderLeftWidth') + px('paddingLeft'), t = px('borderTopWidth') + px('paddingTop');
-    x += l; y += t; w -= l + px('borderRightWidth') + px('paddingRight'); h -= t + px('borderBottomWidth') + px('paddingBottom');
+    var l = px('borderLeftWidth') + px('paddingLeft'), t = px('borderTopWidth') + px('paddingTop'), full = [w, h];
+    var right = px('borderRightWidth') + px('paddingRight'), bottom = px('borderBottomWidth') + px('paddingBottom');
+    x += l; y += t; w -= l + right; h -= t + bottom;
     var whole = Math.abs(x) < 1 && Math.abs(y) < 1 && Math.abs(w - p.clientWidth) < 1 && Math.abs(h - p.clientHeight) < 1;
     c.left = whole ? '0' : x + 'px'; c.top = whole ? '0' : y + 'px'; c.width = whole ? '100%' : w + 'px'; c.height = whole ? '100%' : h + 'px';
     if (btn && p === el) { btn.style.right = whole ? '8px' : p.clientWidth - x - w + 8 + 'px'; btn.style.bottom = whole ? '8px' : p.clientHeight - y - h + 8 + 'px'; }
-    ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].forEach(function (k) {
-      k = 'border' + k + 'Radius'; c[k] = !l && !t ? look[k] : Math.max(0, px(k) - Math.max(l, t)) + 'px';
+    // the corners of the content: those of the border box (which percentages refer to) less the border and padding beside each
+    [['TopLeft', l, t], ['TopRight', right, t], ['BottomRight', right, bottom], ['BottomLeft', l, bottom]].forEach(function (k) {
+      var name = 'border' + k[0] + 'Radius', r = look[name].split(' ');
+      c[name] = !(l || t || right || bottom) ? look[name] : [0, 1].map(function (i) {
+        var v = r[i] || r[0]; return Math.max(0, (/%$/.test(v) ? parseFloat(v) / 100 * full[i] : parseFloat(v) || 0) - k[i + 1]) + 'px';
+      }).join(' ');
     });
     c.filter = look.filter === 'none' ? '' : look.filter;
     fit = look.objectFit || 'fill';

@@ -96,13 +96,15 @@ const tests = {
       cover: '<div id="cover" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:cover;object-position:20% 50%"></div>',
       contain: '<div id="contain" style="width:200px;height:200px"><img style="width:100%;height:100%;object-fit:contain"></div>',
       centred: '<div id="centred" style="width:500px;height:100px;text-align:center"><img style="max-height:100%"></div>',
-      framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>' };
+      framed: '<div id="framed" style="width:300px"><img style="width:100%;box-sizing:border-box;border:10px solid;border-radius:30px;display:block"></div>',
+      oval: '<div id="oval" style="width:300px"><img style="width:100%;height:200px;box-sizing:border-box;border:10px solid;border-radius:50%;display:block"></div>' };
+    const corner = { framed: '20px', oval: '140px 90px' };      // of the border box less the border; percentages are of each side
     const t = await open(page(Object.values(layouts).join('')), (send) => send('Emulation.setDeviceMetricsOverride', { width: 600, height: 1200, deviceScaleFactor: 1, mobile: false }));
     for (const k in layouts) {
-      const [edge, img, canvas, look] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
-        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition]; p.pause(); return r`);
+      const [edge, img, canvas, look, round] = await t.run(`var p = mount('#${k}'), i = p.fallback, s = getComputedStyle(i), c = getComputedStyle(p.canvas), fit = s.objectFit + s.objectPosition; await until(() => shows(p) === 'motion');
+        var r = [parseFloat(s.borderLeftWidth), box(i), box(p.canvas), fit === c.objectFit + c.objectPosition, c.borderTopLeftRadius]; p.pause(); return r`);
       const [x, y, w, h] = img.split(',').map(Number);
-      equal([canvas, look], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true], k);
+      equal([canvas, look, round], [[x + edge, y + edge, w - 2 * edge, h - 2 * edge].join(), true, corner[k] || '0px'], k);
     }
     await t.close();
   },
