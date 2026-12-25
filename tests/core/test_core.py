@@ -299,6 +299,16 @@ class SceneCheck(unittest.TestCase):
         # a hook may define the channel and read the key itself
         self.assertEqual(len(self._check(scene, "world.ch.add('tlt', {}); layer.def.opacty")), 4)
 
+    def test_a_value_of_another_kind_is_no_settings_and_a_failure_is_one_warning(self):
+        for odd in (True, 1, "x", [1], [{}], [[1]]):
+            for part in ("wind", "light", "channels", "camera"):
+                self.assertEqual(self._check({part: odd, "layers": [{"id": "a"}]}), [], (part, odd))
+        said = self._check({"layers": [{"id": "a", "motion": [{"preset": ["tree"]}]}]})
+        self.assertEqual(["unknown preset" in w for w in said], [True])
+        # whatever goes wrong in here, the bundle goes on
+        said = scenecheck.check({"layers": []}, None)
+        self.assertEqual(["could not be looked over" in w for w in said], [True])
+
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 CLI = os.path.join(ROOT, "bin", "living-picture")

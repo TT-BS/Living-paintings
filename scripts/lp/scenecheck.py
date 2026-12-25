@@ -21,10 +21,24 @@ def _like(word, known):
     return '; did you mean "%s"?' % near[0] if near else ""
 
 
+def _dict(v):
+    """v when it holds settings, else none: "wind": true is wind with nothing set, to the player too."""
+    return v if isinstance(v, dict) else {}
+
+
 def check(scene, runtime, hooks=""):
     """Warnings for a scene dict, given the player's source and the hook file's. An empty list when all is well."""
     out = []
-    channels = scene.get("channels") or {}
+    try:
+        _look(out, scene, runtime, hooks)
+    except Exception as e:                  # a check that fails must not cost the bundle
+        out.append("the scene could not be looked over to the end (%s: %s): check by eye that everything moves"
+                   % (type(e).__name__, " ".join(str(e).split())))
+    return out
+
+
+def _look(out, scene, runtime, hooks):
+    channels = _dict(scene.get("channels"))
     code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", runtime, flags=re.S)
     words = set(re.findall(r"""(?:\.|["'])([A-Za-z_]\w*)""", code))      # what it reads: .name or 'name'
     presets = set(re.findall(r"^\s*(\w+):\s*\{", runtime.split("LP.PRESETS = {", 1)[-1].split("\n};", 1)[0], re.M))
@@ -57,7 +71,7 @@ def check(scene, runtime, hooks=""):
     keys("scene", scene)
     for part in ("camera", "wind", "light", "rest"):
         keys(part, scene.get(part))
-    wind, light = scene.get("wind") or {}, scene.get("light") or {}
+    wind, light = _dict(scene.get("wind")), _dict(scene.get("light"))
     keys("wind.gust", wind.get("gust"))
     keys("wind.opening", wind.get("opening"))
     keys("light.shade", light.get("shade"))
@@ -89,7 +103,7 @@ def check(scene, runtime, hooks=""):
             kind(at, m.get("type", "sway"), MOTIONS, "type")
             keys(at, m)
             if m.get("type", "sway") == "sway":
-                if m.get("preset") not in presets | {None}:
+                if m.get("preset") not in [None, *presets]:         # a list: the value may be one that has no hash
                     out.append('%s: unknown preset "%s", so plant is used%s' % (at, m["preset"], _like(m["preset"], presets)))
                 if m.get("drive") != "wind":
                     channel(at + ".drive", m.get("drive"))
@@ -116,4 +130,3 @@ def check(scene, runtime, hooks=""):
         if isinstance(s, dict):
             kind(where + ".sprites", s.get("kind"), SPRITES, "kind")
             keys(where + ".sprites", s)
-    return out
