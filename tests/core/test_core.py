@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -234,6 +235,27 @@ class Bundle(unittest.TestCase):
         self.assertNotIn("</script><b>", page)
         self.assertNotIn("<i>T</i>", page)
         self.assertIn('alt="a &quot;b&quot;"', page)
+
+    def test_a_pillow_that_cannot_write_webp_gives_png(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pic = np.random.default_rng(2).integers(0, 255, (24, 32, 3), np.uint8)
+            Image.fromarray(pic).save(os.path.join(folder, "p.png"))
+            plan = {"image": "p.png", "format": "webp",
+                    "layers": [{"id": "a", "parts": [{"rect": [8, 8, 20, 18], "mode": "exact"}]}]}
+            with open(os.path.join(folder, "scene.json"), "w") as f:
+                json.dump({"layers": [{"id": "base"}, {"id": "a"}]}, f)
+            Image.init()
+            with mock.patch.dict(Image.SAVE):
+                del Image.SAVE["WEBP"]
+                log = []
+                layers.build(plan, folder, log=log.append)
+                self.assertEqual(sum("cannot write WebP" in line for line in log), 1)
+                for fmt in ("lossless", "auto", "webp"):
+                    log, out = [], os.path.join(folder, fmt)
+                    rep = bundle.bundle(os.path.join(folder, "scene.json"), out, fmt=fmt, log=log.append)
+                    self.assertEqual(sum("cannot write WebP" in line for line in log), 1)
+                    self.assertTrue(rep["asset_contract"]["all_layer_encodings_lossless"])
+                    self.assertEqual(sorted(os.listdir(os.path.join(out, "site", "layers"))), ["a.png", "base.png"])
 
     def test_page_needs_neither_aspect_ratio_nor_an_inline_script(self):
         with tempfile.TemporaryDirectory() as folder:

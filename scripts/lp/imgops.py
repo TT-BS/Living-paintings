@@ -385,6 +385,12 @@ def to_pil(a):
     return Image.fromarray(to_u8(a))
 
 
+def writes_webp():
+    """Whether this Pillow can write WebP: one built without libwebp cannot."""
+    Image.init()
+    return "WEBP" in Image.SAVE
+
+
 def save_image(a, path, quality=92):
     """Write by extension: .png (lossless), .webp, .jpg."""
     im = a if isinstance(a, Image.Image) else to_pil(a)

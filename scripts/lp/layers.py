@@ -591,6 +591,9 @@ def build(plan, plan_dir, log=print):
     fmt = plan.get("format", "png")
     if fmt not in ("png", "webp"):
         raise ValueError("cut layers require PNG or WebP to retain selection alpha")
+    if fmt == "webp" and not io.writes_webp():
+        fmt = "png"
+        log("WARNING: this Pillow cannot write WebP, so the layers are PNG: nothing is lost, the files are larger")
     plate = orig.copy()
     plate_alpha = orig_alpha.copy()
     manifest = {"source_size": [full[0], full[1]], "size": [W, H], "scale": s,

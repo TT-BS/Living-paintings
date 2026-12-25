@@ -33,8 +33,11 @@ def runtime_js():
 def _encode(im, fmt, quality):
     """Encode one layer. "lossless" is the smaller of PNG and lossless WebP, the same
     pixels either way. "auto" keeps a layer lossless when that costs little
-    (flat colour, line art, small cut-outs) and otherwise uses lossy WebP."""
+    (flat colour, line art, small cut-outs) and otherwise uses lossy WebP.
+    Where Pillow cannot write WebP every one of these is PNG."""
     buf = _io.BytesIO()
+    if fmt not in ("png", "jpg") and not image_io.writes_webp():
+        fmt = "png"
     if fmt == "lossless":
         png = _encode(im, "png", quality)
         if max(im.size) > 16383:                 # WebP's limit
@@ -291,6 +294,8 @@ def bundle(scene_path, out_dir, title=None, fmt="png", quality=92, bg="#f3f1ec",
     encoding = []
     fixed_contracts = []
     total = 0
+    if not image_io.writes_webp() and any(L.get("format", fmt) not in ("png", "jpg") for L in scene["layers"]):
+        log("WARNING: this Pillow cannot write WebP, so the layers are PNG: nothing is lost, the files are larger")
     for L in scene["layers"]:
         ref = L.pop("from", L["id"])
         if ref not in by_id:
