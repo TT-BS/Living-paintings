@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -214,6 +215,67 @@ class Photo(unittest.TestCase):
             found = photo._edge_quads(pic, mag, ang, edges, t)
             self.assertTrue(found, "nothing found at lean %d" % lean)
             self.assertLess(np.abs(found[0]["quad"] - quad).max(), 2.0)
+
+
+class PhotoBoundary(unittest.TestCase):
+    """The work's outline in small drawn scenes (flat colours, a little blur), on any system: Apple Vision's answer is
+    self.vision, nothing unless a test sets it."""
+    SHEET = [[150, 110], [650, 130], [640, 500], [140, 480]]
+    PAINTED = [[190, 148], [612, 165], [604, 464], [181, 447]]       # the painted area on SHEET
+    PAINT = (0.25, 0.45, 0.65)
+
+    def setUp(self):
+        self.vision = []
+        patch = mock.patch.object(photo, "_vision_quads", lambda path, size: (self.vision, None))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def scene(self, back, *shapes, texture=0.0):
+        """8-bit picture of (quad, colour) shapes, one over the other, on a plain or rough wall."""
+        pic = np.full((600, 800, 3), back, np.float32)
+        rough = np.random.default_rng(3).standard_normal((600, 800, 1))
+        pic += texture * ndi.gaussian_filter(rough, (1, 1, 0)).astype(np.float32)
+        for quad, colour in shapes:
+            pic[io.poly_mask((600, 800), np.array(quad, float))] = colour
+        return np.clip(ndi.gaussian_filter(pic, (0.8, 0.8, 0)) * 255 + 0.5, 0, 255).astype(np.uint8)
+
+    def find(self, rgb):
+        small, sc = photo._small(rgb)
+        return photo._boundary(None, rgb, small, sc, photo._edge_maps(small), None)[0]
+
+    def assertQuad(self, found, quad, tol=2.0):
+        self.assertLess(np.abs(np.asarray(found) - np.array(quad, float)).max(), tol)
+
+    def test_a_faint_sheet_on_rough_plaster(self):
+        best = self.find(self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1))[0]
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], self.SHEET)
+
+    def test_a_steep_view(self):
+        steep = [[300, 150], [540, 90], [520, 560], [305, 380]]     # top and bottom 45 degrees apart
+        best = self.find(self.scene(0.75, (steep, (0.2, 0.25, 0.4))))[0]
+        self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+        self.assertQuad(best["quad"], steep)
+
+    def test_sides_bowed_by_the_lens(self):
+        k, c, R = -0.12, (400.0, 300.0), 500.0
+        t = np.linspace(0, 1, 50)[:, None]
+        q = np.array([[60, 40], [740, 50], [730, 560], [70, 550]], float)
+        ring = np.concatenate([q[i] + t * (q[(i + 1) % 4] - q[i]) for i in range(4)])
+        small = self.scene(0.35, (np.c_[photo._distort(ring[:, 0], ring[:, 1], k, c, R)], 0.6)) / np.float32(255)
+        maps = photo._edge_maps(small)
+        bowed = photo._edge_quads(small, *maps, k=k)
+        self.assertQuad(bowed[0]["quad"], np.c_[photo._distort(q[:, 0], q[:, 1], k, c, R)])
+        self.assertGreater(bowed[0]["support"], 0.95)
+
+    def test_a_vision_quad_near_the_truth_is_taken(self):
+        rgb = self.scene(0.62, (self.SHEET, 0.66), (self.PAINTED, self.PAINT), texture=0.1)
+        for off in (0.0, 4.0):
+            quad = np.array(self.SHEET, float) + [[off, -off], [-off, off], [off, off], [-off, -off]]
+            self.vision = [{"quad": quad, "confidence": 0.9, "kind": "document"}]
+            best = self.find(rgb)[0]
+            self.assertGreaterEqual(best["conf"], photo.MIN_CONF)
+            self.assertQuad(best["quad"], self.SHEET)
 
 
 class SceneCheck(unittest.TestCase):

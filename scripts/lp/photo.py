@@ -4,12 +4,13 @@ People photograph a painting on the wall, on a table, in their hands, in its fra
 lamp. The working picture should instead be the painting as a flat scan under neutral light would show it. This module
 finds the painting in the photo and undoes only what the photo did to it:
 
-  boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges, convex
-               quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to sub-pixel
-               edge points along each side, following a gentle lens bow. Of the credible ones the outermost whose edges
-               reach its corners is the object. A frame, and a mat inside it, is a band of material that goes all round
-               and ends at a straight edge; with --frame auto the painted surface inside is kept. A light, near-neutral
-               band at the outer edge is the sheet's own paper margin and stays, as part of the work.
+  boundary     Apple Vision rectangles (macOS) and an edge finder of its own (Hough lines on colour edges at two scales,
+               convex quadrilaterals supported on all four sides, one corner may lie outside the photo), refined to
+               sub-pixel edge points along each side, following a gentle lens bow. Of the credible ones the outermost
+               whose edges reach its corners is the object. A frame, and a mat inside it, is a band of material that
+               goes all round and ends at a straight edge; with --frame auto the painted surface inside is kept. A
+               light, near-neutral band at the outer edge is the sheet's own paper margin and stays, as part of the
+               work.
   lens         one radial coefficient, kept only when it clearly straightens the sides.
   perspective  the rectangle's real proportions from the camera's 35 mm-equivalent focal length (EXIF), else the
                focal length its two vanishing points give, else a phone's 26 mm (Zhang & He's whiteboard method);
@@ -43,6 +44,7 @@ from scipy import ndimage as ndi
 from . import imgops as io
 
 DETECT = 1000          # longer side (px) of the copy the boundary is searched on
+COARSE = 3.0           # scale (px there) of the second, coarser look for edges that fine texture or a smear hides
 WORK = 1600            # prepare's default cap: blur and size warnings are judged at this working size
 FILM_DIAG = 43.2666    # mm: the 36 x 24 mm frame that 35 mm-equivalent focal lengths refer to (by its diagonal)
 PHONE_F35 = 26.0       # typical main phone camera, used only to estimate the tilt when the file has no focal length
@@ -372,6 +374,12 @@ def _lens_fit(sides, c, R):
     return float(k), _straightness(sides, 0.0, c, R), _straightness(sides, k, c, R)
 
 
+def _bent(k, before, after, size):
+    """Whether the lens bend k that _lens_fit found is real: it straightens the sides clearly (px at working size)."""
+    return before is not None and abs(k) < 0.29 and after < 0.75 * before and \
+        before - after > 0.1 * max(size) / float(WORK)
+
+
 # ---------------------------------------------------------------- edges on the detection copy
 
 def _shrunk(rgb8, size):
@@ -398,17 +406,19 @@ def _u8(a, rows=256):
     return out
 
 
-def _edge_maps(small):
-    """Colour edge strength (Di Zenzo), its normal direction (0..pi) and thin edges (non-maximum suppressed)."""
+def _edge_maps(small, sigma=1.2):
+    """Colour edge strength (Di Zenzo), its normal direction (0..pi) and thin edges (non-maximum suppressed), at the
+    scale sigma (px). The floor of the threshold is what sensor and JPEG noise leave, which falls with the square of
+    the scale."""
     lab = io.rgb_to_lab(small)
     Jxx = Jyy = Jxy = 0.0
     for ch, wgt in ((lab[..., 0], 1.0), (lab[..., 1], 0.5), (lab[..., 2], 0.5)):
-        g = ndi.gaussian_filter(ch * wgt, 1.2)
+        g = ndi.gaussian_filter(ch * wgt, sigma)
         gx, gy = ndi.sobel(g, 1) / 8.0, ndi.sobel(g, 0) / 8.0
         Jxx, Jyy, Jxy = Jxx + gx * gx, Jyy + gy * gy, Jxy + gx * gy
     mag = np.sqrt(0.5 * (Jxx + Jyy + np.sqrt((Jxx - Jyy) ** 2 + 4 * Jxy * Jxy)))
     ang = (0.5 * np.arctan2(2 * Jxy, Jxx - Jyy)) % np.pi
-    t = max(0.008, 1.5 * float(np.median(mag)))
+    t = max(0.008 * (1.2 / sigma) ** 2, 1.5 * float(np.median(mag)))
     return mag, ang, _thin(mag, ang) & (mag > t), t
 
 
@@ -424,8 +434,19 @@ def _thin(mag, ang):
     return thin
 
 
-def _hough(edges, ang, mag, t, n=60):
-    """Straight lines (normal angle, offset from the centre, votes) from oriented edge pixels."""
+def _span(w, h, k=0.0):
+    """Half the length (px) a line can have across the picture, once the lens bend k is taken out of it."""
+    r = math.hypot(w, h) / 2.0
+    if k:
+        x, y = _undistort(np.array([w / 2.0]), np.array([h / 2.0]), k, (0.0, 0.0), r)
+        r = float(np.hypot(x, y)[0])
+    return int(math.ceil(r)) + 2
+
+
+def _hough(edges, ang, mag, t, n=60, rim=4, k=0.0):
+    """Straight lines (normal angle, offset from the centre, votes) from oriented edge pixels; none within rim px of
+    the photo's border. With a lens bend k (k1 about the centre, radius half the diagonal) the lines are straight in
+    the picture with that bend taken out, bowed in the photo."""
     h, w = edges.shape
     ys, xs = np.nonzero(edges)
     if len(xs) < 50:
@@ -433,14 +454,17 @@ def _hough(edges, ang, mag, t, n=60):
     wt = np.minimum(1.0, mag[ys, xs] / (3 * t))
     th0 = ang[ys, xs]
     X, Y = xs + 0.5 - w / 2.0, ys + 0.5 - h / 2.0
+    if k:
+        X, Y = _undistort(X, Y, k, (0.0, 0.0), math.hypot(w, h) / 2.0)
     step = math.radians(0.5)
     nth = int(round(math.pi / step))
-    D = int(math.ceil(math.hypot(w, h) / 2)) + 2
+    D = _span(w, h, k)
     nr = 2 * D + 1
     acc = np.zeros(nth * nr)
+    cos_, sin_ = np.cos(np.arange(nth) * step), np.sin(np.arange(nth) * step)
     for dk in range(-6, 7):                         # +-3 degrees round each pixel's own direction
         ti = np.round(th0 / step + dk).astype(np.int64) % nth
-        r = X * np.cos(ti * step) + Y * np.sin(ti * step)
+        r = X * cos_[ti] + Y * sin_[ti]
         acc += np.bincount(ti * nr + np.round(r).astype(np.int64) + D, weights=wt * (1 - abs(dk) / 9.0),
                            minlength=nth * nr)
     # a line's votes straddle neighbouring bins: sum them (votes ~ its length in px), then keep local maxima; a
@@ -467,22 +491,28 @@ def _hough(edges, ang, mag, t, n=60):
             lines.append((th, rho, float(vals[i])))
         if len(lines) >= n:
             break
-    lines = [_settle(l, X, Y, th0, wt) for l in lines]
+    by_dir = np.argsort(th0)
+    lines = [_settle(l, X, Y, th0, wt, by_dir, th0[by_dir]) for l in lines]
     # the photo's own border (a filter's rim, a blurred frame of px) is no edge of anything in it
-    return [l for l in lines if not (abs(math.sin(l[0])) < 0.01 and abs(l[1]) > w / 2.0 - 4 or
-                                     abs(math.cos(l[0])) < 0.01 and abs(l[1]) > h / 2.0 - 4)]
+    return [l for l in lines if not (abs(math.sin(l[0])) < 0.01 and abs(l[1]) > w / 2.0 - rim or
+                                     abs(math.cos(l[0])) < 0.01 and abs(l[1]) > h / 2.0 - rim)]
 
 
-def _settle(line, X, Y, th0, wt):
+def _settle(line, X, Y, th0, wt, by_dir, dirs):
     """The line fitted to the edge pixels beside it: half a degree, the step of the search, is several px at the ends
-    of a long side. Kept only while it stays the same line."""
+    of a long side. Kept only while it stays the same line. by_dir lists the pixels in the order of their directions
+    (dirs), so that only the few of the line's own direction are looked at."""
     th, rho, votes = line
     for reach in (2.5, 1.5):
         c, s = math.cos(th), math.sin(th)
-        near = (np.abs(X * c + Y * s - rho) < reach) & (np.abs(np.sin(th0 - th)) < 0.1)
-        if near.sum() < 20:
+        t = th % math.pi
+        like = [by_dir[np.searchsorted(dirs, t + turn - 0.101):np.searchsorted(dirs, t + turn + 0.101)]
+                for turn in (-math.pi, 0.0, math.pi)]           # directions come round again at 180 degrees
+        i = np.sort(np.concatenate(like))
+        i = i[(np.abs(X[i] * c + Y[i] * s - rho) < reach) & (np.abs(np.sin(th0[i] - th)) < 0.1)]
+        if len(i) < 20:
             return line
-        w, x, y = wt[near], X[near], Y[near]
+        w, x, y = wt[i], X[i], Y[i]
         mx, my = float(np.average(x, weights=w)), float(np.average(y, weights=w))
         dx, dy = x - mx, y - my
         a = 0.5 * math.atan2(2 * float((w * dx * dy).sum()), float((w * dx * dx).sum() - (w * dy * dy).sum()))
@@ -495,36 +525,52 @@ def _settle(line, X, Y, th0, wt):
     return th, rho, votes
 
 
-
-
-def _supports(lines, edges, ang, shape):
-    """For each line, the running count of samples along it that sit on an edge of the same direction."""
+def _supports(lines, edges, ang, shape, reach=1, k=0.0):
+    """For each line, the running count of samples along it that sit on an edge of the same direction (within reach
+    px of it), and of the samples that are inside the photo (a line of the lens bend k is followed along its bow)."""
     h, w = shape
-    D = int(math.ceil(math.hypot(w, h) / 2)) + 2
+    D = _span(w, h, k)
     ts = np.arange(-D, D + 1, dtype=float)
-    cums = []
+    cums, seen = [], []
     for th, rho, _ in lines:
         nx, ny = math.cos(th), math.sin(th)
         px, py = w / 2.0 + rho * nx - ts * ny, h / 2.0 + rho * ny + ts * nx
         hit = np.zeros(len(ts), bool)
-        for o in (-1.0, 0.0, 1.0):
-            xi, yi = np.floor(px + o * nx).astype(int), np.floor(py + o * ny).astype(int)
+        for o in np.arange(-reach, reach + 1.0):
+            qx, qy = px + o * nx, py + o * ny
+            if k:
+                qx, qy = _distort(qx, qy, k, (w / 2.0, h / 2.0), math.hypot(w, h) / 2.0)
+            xi, yi = np.floor(qx).astype(int), np.floor(qy).astype(int)
             ok = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
             e = np.zeros(len(ts), bool)
             e[ok] = edges[yi[ok], xi[ok]] & (np.abs(np.sin(ang[yi[ok], xi[ok]] - th)) < 0.21)
             hit |= e
+            if o == 0:
+                seen.append(np.concatenate([[0], np.cumsum(ok)]))
         cums.append(np.concatenate([[0], np.cumsum(hit)]))
-    return np.array(cums, dtype=np.float64), D
+    return (np.array(cums, dtype=np.float64).reshape(len(lines), 2 * D + 2), D,
+            np.array(seen, dtype=np.float64).reshape(len(lines), 2 * D + 2))
 
 
-def _edge_quads(small, mag, ang, edges, t, top=16):
-    """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px)."""
+def _edge_quads(small, mag, ang, edges, t, top=16, k=0.0, coarse=None):
+    """Convex quadrilaterals whose four sides are well supported by straight edges, best first (detection px). With a
+    lens bend k the sides are sought as that lens bows them; the corners returned are where they are in the photo.
+    coarse is _edge_maps(small, COARSE) when the caller has it."""
     h, w = small.shape[:2]
-    lines = _hough(edges, ang, mag, t)
+    lines = _hough(edges, ang, mag, t, k=k)
+    # A second, coarser look for the sides the first cannot see: against rough plaster, canvas weave or noise a
+    # sheet's edge is hardly stronger than the texture beside it, and a smeared edge (camera shake) has no steep
+    # place at all; over a wider scale the texture averages out and the smear is one edge. The lines the first
+    # look did not find are added, and every line is judged on the edges of either scale, whichever hold it better.
+    mag2, ang2, edges2, t2 = coarse or _edge_maps(small, COARSE)
+    lines += [l for l in _hough(edges2, ang2, mag2, t2, n=30, rim=4 + 2 * COARSE, k=k)
+              if not any(abs(math.sin(l[0] - m[0])) < 0.03 and
+                         abs(l[1] - (m[1] if math.cos(l[0] - m[0]) > 0 else -m[1])) < 3 for m in lines)]
     N = len(lines)
     if N < 4:
         return []
-    cums, D = _supports(lines, edges, ang, (h, w))
+    cums, D, seen = _supports(lines, edges, ang, (h, w), k=k)
+    cums2 = _supports(lines, edges2, ang2, (h, w), reach=2, k=k)[0]
     th = np.array([l[0] for l in lines])
     rho = np.array([l[1] for l in lines])
     nx, ny = np.cos(th), np.sin(th)
@@ -535,21 +581,27 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
         Py = (nx[:, None] * r[None, :] - r[:, None] * nx[None, :]) / det
     T = (Px - w / 2.0) * (-ny[:, None]) + (Py - h / 2.0) * nx[:, None]      # T[i, j]: where j meets i, along i
     mind = min(w, h)
-    pairs, pdir, pvote = [], [], []
+    pairs, pdir, pvote, steep = [], [], [], []
     for i in range(N):
         for j in range(i + 1, N):
-            if abs(math.sin(th[i] - th[j])) < 0.5:
+            # opposite sides: within 30 degrees of each other, or up to 60 where the view is steep (the two sides that
+            # run away from the camera then draw together like rails)
+            apart = abs(math.sin(th[i] - th[j]))
+            if apart < 0.87:
                 s = 1.0 if math.cos(th[i] - th[j]) > 0 else -1.0
-                if abs(rho[i] - s * rho[j]) >= 0.08 * mind:
+                if apart >= 0.5 or abs(rho[i] - s * rho[j]) >= 0.08 * mind:
                     pairs.append((i, j))
                     pdir.append(math.atan2(math.sin(2 * th[i]) + math.sin(2 * th[j]),
                                            math.cos(2 * th[i]) + math.cos(2 * th[j])) / 2)
                     pvote.append(lines[i][2] + lines[j][2])
+                    steep.append(apart >= 0.5)
     if len(pairs) < 2:
         return []
-    keep = np.argsort(-np.array(pvote))[:500]
-    pairs = [pairs[k] for k in keep]
-    pdir = np.array([pdir[k] for k in keep])
+    # the strongest of each kind: most steep pairs are chance, and must not crowd out the others
+    by_vote, steep = np.argsort(-np.array(pvote)), np.array(steep)
+    keep = np.concatenate([by_vote[~steep[by_vote]][:500], by_vote[steep[by_vote]][:120]])
+    pairs = [pairs[i] for i in keep]
+    pdir = np.array([pdir[i] for i in keep])
     A, B = np.triu_indices(len(pairs), 1)
     sel = np.abs(np.sin(pdir[A] - pdir[B])) > math.sin(math.radians(40))
     A, B = A[sel], B[sel]
@@ -562,9 +614,11 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     C = np.stack([np.stack([Px[a, b], Py[a, b]], -1) for a, b in ((I, K), (I, L), (J, L), (J, K))], 1)  # (n,4,2)
     fin = np.isfinite(C).all((1, 2))
     tol = 1.5
-    with np.errstate(invalid="ignore"):
-        cin = (C[..., 0] > -tol) & (C[..., 0] < w + tol) & (C[..., 1] > -tol) & (C[..., 1] < h + tol)
-        near = (C[..., 0] > -0.25 * w) & (C[..., 0] < 1.25 * w) & (C[..., 1] > -0.25 * h) & (C[..., 1] < 1.25 * h)
+    C = np.where(fin[:, None, None], C, 0.0)
+    # where the corners are in the photo (Cp): the same, unless a lens bend was taken out of the lines
+    Cp = np.stack(_distort(C[..., 0], C[..., 1], k, (w / 2.0, h / 2.0), math.hypot(w, h) / 2.0), -1) if k else C
+    cin = (Cp[..., 0] > -tol) & (Cp[..., 0] < w + tol) & (Cp[..., 1] > -tol) & (Cp[..., 1] < h + tol)
+    near = (Cp[..., 0] > -0.25 * w) & (Cp[..., 0] < 1.25 * w) & (Cp[..., 1] > -0.25 * h) & (Cp[..., 1] < 1.25 * h)
     inside = fin & near.all(1) & (cin.sum(1) >= 3)      # one corner may lie outside: a work cut off by the photo
     e = np.roll(C, -1, 1) - C
     z = e[..., 0] * np.roll(e, -1, 1)[..., 1] - e[..., 1] * np.roll(e, -1, 1)[..., 0]
@@ -573,7 +627,7 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     ok = inside & conv & (lens.min(1) > 0.1 * mind)
     if not ok.any():
         return []
-    I, J, K, L, C, lens = I[ok], J[ok], K[ok], L[ok], C[ok], lens[ok]
+    I, J, K, L, C, Cp, lens = I[ok], J[ok], K[ok], L[ok], C[ok], Cp[ok], lens[ok]
 
     # where each line is inside the picture (its t range), so a side running out of the photo is judged on the part
     # that is in it
@@ -589,11 +643,12 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     def sup(li, ta, tb):
         lo, hi = np.minimum(ta, tb), np.maximum(ta, tb)
         pad = 0.04 * (hi - lo)                      # corners may be rounded, occluded or shadowed
-        vlo, vhi = np.maximum(lo + pad, tv0[li]), np.minimum(hi - pad, tv1[li])
+        vlo, vhi = (lo + pad, hi - pad) if k else (np.maximum(lo + pad, tv0[li]), np.minimum(hi - pad, tv1[li]))
         a = np.clip(np.floor(vlo + D).astype(int), 0, 2 * D + 1)
         b = np.clip(np.ceil(vhi + D).astype(int), 0, 2 * D + 1)
-        s = (cums[li, b] - cums[li, a]) / np.maximum(1, b - a)
-        return np.where(vhi - vlo >= 0.5 * (hi - lo - 2 * pad), s, 0.0)
+        n = seen[li, b] - seen[li, a] if k else b - a        # a bowed line: in sight where its samples are
+        s = np.maximum(cums[li, b] - cums[li, a], cums2[li, b] - cums2[li, a]) / np.maximum(1, n)
+        return np.where((n if k else vhi - vlo) >= 0.5 * (hi - lo - 2 * pad), s, 0.0)
     S = np.stack([sup(I, T[I, K], T[I, L]), sup(L, T[L, I], T[L, J]), sup(J, T[J, L], T[J, K]),
                   sup(K, T[K, J], T[K, I])], 1)
     x, y = C[..., 0], C[..., 1]
@@ -608,16 +663,16 @@ def _edge_quads(small, mag, ang, edges, t, top=16):
     # the best supported, and the largest well supported: a frame's outer edge lies only a few px outside its
     # mouldings and the painting's edge, so near-duplicates are suppressed finely
     by_score = idx[np.argsort(-score[idx])]
-    by_area = [k for k in idx[np.argsort(-area[idx])] if smin[k] >= 0.6]
+    by_area = [i for i in idx[np.argsort(-area[idx])] if smin[i] >= 0.6]
     for order, n in ((by_score, top), (by_area, top // 2)):
         added = 0
-        for k in order:
+        for i in order:
             if added >= n:
                 break
-            q = _order(C[k])
+            q = _order(Cp[i])
             if any(np.abs(q - o["quad"]).max() < 0.005 * diag for o in out):
                 continue
-            out.append({"quad": q, "support": float(smin[k]), "score": float(score[k]), "area": float(area[k])})
+            out.append({"quad": q, "support": float(smin[i]), "score": float(score[i]), "area": float(area[i])})
             added += 1
     return out
 
@@ -1631,7 +1686,8 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
     mag, ang, edges, thr = maps
     win = 2.0 / sc + 3.0
     vq, note = _vision_quads(photo, (W, H))
-    jobs = [(e["quad"] / sc, win) for e in _edge_quads(small, mag, ang, edges, thr)]
+    coarse = _edge_maps(small, COARSE)
+    jobs = [(e["quad"] / sc, win) for e in _edge_quads(small, mag, ang, edges, thr, coarse=coarse)]
     jobs += [(v["quad"], max(6.0, 0.006 * diag)) for v in vq]
     with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
         refs = list(pool.map(lambda j: _refine(rgb, j[0], j[1]), jobs))
@@ -1644,7 +1700,8 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         if not same:
             cands.append({"quad": ref["quad"], "ref": ref, "source": "vision", "vision": v["confidence"]})
     min_area = 0.05 if camera_photo else 0.10
-    for c in cands:
+
+    def judge(c):
         sup = c["ref"]["support"]
         res = [s["resid"] for s in c["ref"]["sides"] if s["resid"] is not None]
         straight = 1.0 if not res else float(np.clip(1.2 - max(res) / (0.0015 * diag + 0.5), 0, 1))
@@ -1672,6 +1729,29 @@ def _boundary(photo, rgb, small, sc, maps, corners, camera_photo=True):
         c["score"] = conf * max(c["area"], 1e-6) ** 0.3
         ends = [e for s in c["ref"]["sides"] for e in (s.get("ends") or []) if e is not None]
         c["reach"] = min(ends) if len(ends) >= 6 else 0.0
+    for c in cands:
+        judge(c)
+    # The lens is one for the whole photo: where the sides of the surest find bow, every other side bows with them,
+    # and a faint one (a sheet's edge on rough plaster) is then found only along its bow. So the search is run once
+    # more with that bend taken out, and what it finds is judged like the rest.
+    sure = [c for c in cands if c["conf"] >= MIN_CONF]
+    if sure:
+        lead = max(sure, key=lambda c: c["conf"])
+        k, sb, sa = _lens_fit([sd["pts"] for sd in lead["ref"]["sides"] if sd["support"] >= 0.5], (W / 2.0, H / 2.0),
+                              diag / 2.0)
+        if abs(k) >= 0.03 and _bent(k, sb, sa, (W, H)):
+            more = [e["quad"] / sc for e in _edge_quads(small, mag, ang, edges, thr, k=k, coarse=coarse)]
+            seen = [j[0] for j in jobs] + [c["quad"] for c in cands]
+            # the outermost is taken in the end, so nothing smaller than the surest is of use
+            more = [q for q in more if _area(q) >= 0.97 * _area(lead["quad"]) and
+                    not any(np.abs(q - s).max() < 0.003 * diag for s in seen)]
+            with ThreadPoolExecutor(max(1, min(8, os.cpu_count() or 1))) as pool:
+                refs = list(pool.map(lambda q: _refine(rgb, q, win), more))
+            for ref in refs:
+                if not any(np.abs(ref["quad"] - c["quad"]).max() < 0.002 * diag for c in cands):
+                    cands.append({"quad": ref["quad"], "ref": ref, "source": "edges"})
+                    judge(cands[-1])
+
     cands.sort(key=lambda c: -c["score"])
     # Lines of nested rectangles (frame, mat, painting) combine into many well-supported quads, some mixing an
     # inner side with an outer one. The outermost credible one is the object; the bands inside it are read later.
@@ -1928,8 +2008,7 @@ def rectify(photo, out, review=None, corners=None, frame="auto", lens="auto", li
         k, sb, sa = _lens_fit(pts_sides, c0, R0)
         if sb is not None:
             rep["lens"].update(k1=_r(k, 4), straightness_px_before=_r(sb, 2), straightness_px_after=_r(sb, 2))
-            px_work = max(W, H) / float(WORK)          # input px per working px
-            if sb - sa > 0.1 * px_work and sa < 0.75 * sb and abs(k) < 0.29:
+            if _bent(k, sb, sa, (W, H)):
                 k1 = k
                 rep["lens"].update(applied=True, straightness_px_after=_r(sa, 2))
     sides_art = (inner_ref or best.get("ref") or {}).get("sides")
