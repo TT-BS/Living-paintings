@@ -544,6 +544,13 @@ def _rest_metrics(colour_premult, alpha, source_rgb, source_alpha):
             "space": "premultiplied sRGB plus alpha, normalized 0..1"}
 
 
+def _nothing_left(lid, fill_spec):
+    return ValueError('layer %s: with the %g px kept clear round it (fill "spread") it leaves no paint%s to fill the '
+                      'ground behind it from. Select less of the picture, or, for a layer that does not move, set "fill": '
+                      '{"method": "none"}' % (lid, fill_spec.get("spread", 3), ' that its fill "from" and "avoid" allow'
+                                              if fill_spec.get("from") or fill_spec.get("avoid") else ""))
+
+
 def encoded_rest_metrics(manifest, work, source_rgb, source_alpha):
     """Measure the files actually saved, independently of float cut results."""
     H, W = source_alpha.shape
@@ -683,6 +690,8 @@ def build(plan, plan_dir, log=print):
                     source &= specified_source
                 if avoid_mask is not None:
                     source &= ~avoid_mask
+                if not (source & ~hole).any():
+                    raise _nothing_left(lid, fill_spec)
                 new_plate = inpaint.diffuse_fill(plate, hole, source=source)
             elif method == "surfaces":
                 if surf_labels is None:
@@ -739,6 +748,8 @@ def build(plan, plan_dir, log=print):
                     # invent a white matte; coverage is distributed below.
                     new_plate = plate.copy()
                     log("  %-14s no painted fill reference; no colour invented" % lid)
+                elif hole.all():
+                    raise _nothing_left(lid, fill_spec)
                 else:
                     new_plate = inpaint.fill(plate, hole, source=source,
                                              reach=(reach * s if reach else None),
@@ -1006,5 +1017,5 @@ def _review_layer(lid, rect, blend, fg, alpha, before, after, out_dir):
 def _save_fit(im, path, max_side):
     if max(im.size) > max_side:
         k = max_side / float(max(im.size))
-        im = im.resize((int(im.width * k), int(im.height * k)), Image.LANCZOS)
+        im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.LANCZOS)
     im.convert("RGB").save(path, "JPEG", quality=88)

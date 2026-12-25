@@ -131,6 +131,22 @@ class Cut(unittest.TestCase):
         self.assertIn("layer-blue.jpg", cold)
         self.assertLess(man["rest_error"]["mean"], 0.005)
 
+    def test_tiny_and_thin_pictures(self):
+        def cut(w, h, part, **fill):
+            with tempfile.TemporaryDirectory() as folder:
+                pic = np.random.default_rng(3).integers(0, 255, (h, w, 3), np.uint8)
+                Image.fromarray(pic).save(os.path.join(folder, "in.png"))
+                plan = {"image": "in.png", "layers": [{"id": "a", "feather": 0, "min_area": 0, "fill": fill,
+                                                       "parts": [{"rect": part, "mode": "exact"}]}]}
+                return layers.build(plan, folder, log=lambda m: None)
+        for size in ((2000, 1), (1, 2000), (3000, 2)):              # a review sheet of these is less than a pixel high
+            self.assertEqual(cut(*size, [0, 0, max(1, size[0] // 3), max(1, size[1] // 3)])["rest_error"]["max"], 0)
+        for method in ("patch", "smooth"):
+            for size in ((8, 8), (3, 2)):
+                with self.assertRaisesRegex(ValueError, "layer a: .*leaves no paint.*none"):
+                    cut(*size, [0, 0, *size], method=method)
+        self.assertEqual(cut(3, 2, [0, 0, 3, 2], method="none")["rest_error"]["max"], 0)
+
 
 class Selection(unittest.TestCase):
     """What a selector may lift: the thing and its real edge, not the grain of the ground beside it."""
@@ -564,7 +580,8 @@ class CommandLine(unittest.TestCase):
             with open(browser, "w") as f:
                 f.write("#!/bin/sh\ncat >&2 <<'END'\n%sEND\nexit 1\n" % said)
             os.chmod(browser, 0o755)
-            code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", self.d, "--chrome", browser])
+            code, o, err = self.run_(["node", os.path.join(ROOT, "scripts", "capture.mjs"), page, "--out", self.d,
+                                      "--chrome", browser])
             self.assertEqual((code, len(err.strip().splitlines())), (1, 1))
             for word in want:
                 self.assertIn(word, o["error"])
